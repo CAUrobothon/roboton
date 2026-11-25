@@ -59,7 +59,12 @@ def main():
                         help="world: 대회 좌표(x 오른쪽, y 정면) / robot: X 정면, Y 왼쪽")
     parser.add_argument("--base-z", type=float, default=0.0,
                         help="좌표 z=0 기준에서 로봇 베이스 바닥의 높이. 책상 위 연습 0, 대회장(판 위가 0) -17.5")
+    parser.add_argument("--min-z", type=float, default=MIN_TCP_Z,
+                        help=f"집게 끝 최소 높이 [mm] (기본 {MIN_TCP_Z:.0f}). 오차를 확인한 뒤에만 낮추세요")
     args = parser.parse_args()
+    if args.min_z < 3:
+        sys.exit("--min-z 는 3mm 이상으로 지정하세요 (집게 끝이 바닥에 닿지 않게).")
+    globals()["MIN_TCP_Z"] = args.min_z
     if not 0 < args.speed <= 30:
         sys.exit("--speed 는 0보다 크고 30 이하로 지정하세요.")
 
@@ -70,7 +75,7 @@ def main():
     names = ik.JOINTS  # 그리퍼(6번)는 움직이지 않음
 
     print(f"좌표계: {'대회 (x 오른쪽, y 정면)' if args.frame == 'world' else '로봇 (X 정면, Y 왼쪽)'}, "
-          f"베이스 바닥 z = {args.base_z} mm, 속도 {args.speed}°/s")
+          f"베이스 바닥 z = {args.base_z} mm, 속도 {args.speed}°/s, 집게 끝 최소 높이 {MIN_TCP_Z:.0f} mm")
     try:
         arm.check_status()
         print("\n현재 각도:")
