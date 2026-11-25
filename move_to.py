@@ -107,6 +107,7 @@ def main():
         input("\n⚠️ 주변을 비우고 손을 팔 근처에 두세요. Enter → 현재 자세로 고정...")
         arm.hold_all()
         print("고정 완료.")
+        holding = False
 
         while True:
             text = input("\n목표 (x y z [yaw] / grab x y z [yaw] / open / close / home / q): ").strip().lower()
@@ -118,17 +119,21 @@ def main():
                 continue
             if text in ("open", "close"):
                 set_gripper(arm, GRIPPER_OPEN if text == "open" else GRIPPER_CLOSE)
+                if text == "open":
+                    holding = False
                 continue
             grab = text.startswith("grab")
             if grab:
                 text = text[4:]
+            # 잡기 중이거나 블록을 든 동안에는 좌표 = 블록 중심 (고정 집게를 13mm 비킨 자세)
+            solve = ik.ik_grasp if (grab or holding) else ik.ik_topdown
             try:
                 x, y, z, yaw = parse_target(text, args.frame)
-                q = ik.ik_topdown(x, y, z, yaw, limits)
+                q = solve(x, y, z, yaw, limits)
                 pts = check_heights(q)
                 if grab:  # 블록 위에서 수직으로 내려가기 위한 경유점
                     above_z = z + GRAB_APPROACH
-                    q_above = ik.ik_topdown(x, y, above_z, yaw, limits)
+                    q_above = solve(x, y, above_z, yaw, limits)
                     check_heights(q_above)
             except (ValueError, ik.Unreachable) as e:
                 print(f"  ✗ {e}")
@@ -144,9 +149,11 @@ def main():
                 arm.move_together(targets)
                 steps = max(1, round(GRAB_APPROACH / 10))
                 for i in range(1, steps + 1):  # 10mm 간격으로 IK → 비스듬히 내려가지 않음
-                    qi = ik.ik_topdown(x, y, above_z - GRAB_APPROACH * i / steps, yaw, limits)
+                    qi = solve(x, y, above_z - GRAB_APPROACH * i / steps, yaw, limits)
                     arm.move_together({n: arm.deg_to_raw(n, qi[n]) for n in names}, settle=0.0 if i < steps else 0.3)
                 set_gripper(arm, GRIPPER_CLOSE)  # 도착하자마자 닫기
+                holding = True
+                print("  (블록을 든 상태: 이제 입력하는 좌표는 블록 중심 기준. open 하면 해제)")
                 continue
 
             print(f"  대회 좌표 목표: x={x:.1f}, y={y:.1f}, z={z:.1f}, yaw={yaw:.1f}")

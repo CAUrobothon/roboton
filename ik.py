@@ -41,6 +41,8 @@ _URDF = [
 ]
 # 실측 보정: z=40으로 명령했을 때 집게 맨 끝이 35mm → 실제 끝이 URDF TCP보다 집게 방향으로 5mm 더 나가 있음
 TCP_EXTRA_MM = 5.0
+# 실측: 한쪽 집게만 움직이는 구조라 TCP(고정 집게)를 블록 중심에 두면 못 잡음 → 고정 집게를 블록 옆면으로 13mm 비킴
+GRASP_OFFSET_MM = 13.0
 # gripper_frame_joint. gripper_link의 -z 방향 = 집게가 뻗은 방향이므로 z에 보정값을 더 뺀다
 _TCP = ([-0.0079, -0.000218121, -0.0981274 - TCP_EXTRA_MM / 1000], [0, 3.14159, 0])
 _JAW = ([0.0202, 0.0188, -0.0234], [1.5708, -5.24284e-08, -1.41553e-15])  # gripper 관절 (움직이는 집게 회전축)
@@ -95,12 +97,14 @@ def fk(q_deg: dict) -> dict:
     roll_axis = grip[:3, 2]                         # 손목 회전축 (집게가 뻗은 방향과 평행)
     jaw_axis = (grip @ _tf(*_JAW))[:3, 2]           # 움직이는 집게의 경첩 축
     point = -roll_axis if np.dot(-roll_axis, tcp[:3, 3] - grip[:3, 3]) > 0 else roll_axis
-    close_dir = np.cross(jaw_axis, point)           # 집게가 닫히는 방향
+    # 움직이는 집게가 "벌어지는" 방향. 실측(2026-11-25): 집게를 수직으로 내렸을 때 좌우로 벌어지고,
+    # 움직이는 집게는 로봇 기준 오른쪽으로 열림 → URDF gripper 관절 축의 (집게 방향에 수직인) 성분과 같은 방향
+    open_dir = jaw_axis - point * np.dot(jaw_axis, point)
     to_world = lambda v: np.array([-v[1], v[0], v[2]])  # 방향 벡터 회전만
     return {
         "tcp": robot_to_world(tcp[:3, 3]),
         "pointing": to_world(point),
-        "close_dir": to_world(close_dir / np.linalg.norm(close_dir)),
+        "open_dir": to_world(open_dir / np.linalg.norm(open_dir)),
     }
 
 
@@ -196,6 +200,23 @@ def ik_topdown(x: float, y: float, z: float, yaw_deg: float = 0.0, limits: Limit
     return q
 
 
+def ik_grasp(x: float, y: float, z: float, yaw_deg: float = 0.0, limits: Limits | None = None) -> dict:
+    """
+    (x, y) = 블록 중심. 고정 집게가 블록 옆면에 오도록, 집게 끝(TCP)을 "움직이는 집게가 벌어지는 방향의 반대쪽"으로
+    GRASP_OFFSET_MM 만큼 비킨 자세를 구한다. 블록을 들고 옮길 때도 같은 함수를 쓰면 블록 중심이 (x, y)에 온다.
+    """
+    tx, ty = x, y
+    for _ in range(8):  # 비키는 방향이 자세에 따라 조금씩 바뀌므로 몇 번 반복
+        q = ik_topdown(tx, ty, z, yaw_deg, limits)
+        o = fk(q)["open_dir"][:2]
+        o = o / np.linalg.norm(o)
+        nx, ny = x - GRASP_OFFSET_MM * o[0], y - GRASP_OFFSET_MM * o[1]
+        if math.hypot(nx - tx, ny - ty) < 0.05:
+            break
+        tx, ty = nx, ny
+    return ik_topdown(tx, ty, z, yaw_deg, limits)
+
+
 def _ik_once(x: float, y: float, z: float, yaw_deg: float) -> dict:
     p = world_to_robot(x, y, z)
 
@@ -233,11 +254,11 @@ def _ik_once(x: float, y: float, z: float, yaw_deg: float) -> dict:
 
 def _solve_roll(q: dict, yaw_deg: float) -> float:
     """손목 회전 0°와 +1°에서 집게 닫히는 방향을 FK로 재서, 블록 면에 맞는 각도를 구한다."""
-    def close_angle(roll):
-        c = fk({**q, "wrist_roll": roll})["close_dir"]
+    def open_angle(roll):
+        c = fk({**q, "wrist_roll": roll})["open_dir"]
         return math.degrees(math.atan2(c[1], c[0]))
-    a0 = close_angle(0.0)
-    sign = 1.0 if _wrap90(close_angle(1.0) - a0) > 0 else -1.0
+    a0 = open_angle(0.0)
+    sign = 1.0 if _wrap90(open_angle(1.0) - a0) > 0 else -1.0
     return _wrap90(yaw_deg - a0) * sign
 
 
@@ -268,7 +289,7 @@ def _self_test():
                 count += 1
                 worst_pos = max(worst_pos, float(np.linalg.norm(f["tcp"] - [x, y, z])))
                 worst_tilt = max(worst_tilt, math.degrees(math.acos(min(1, -f["pointing"][2]))))
-                ca = math.degrees(math.atan2(f["close_dir"][1], f["close_dir"][0]))
+                ca = math.degrees(math.atan2(f["open_dir"][1], f["open_dir"][0]))
                 worst_yaw = max(worst_yaw, abs(_wrap90(ca - yaw)))
     print(f"\n미션 B 구역 {count}개 자세 검증 (IK → FK 왕복)")
     print(f"  최대 위치 오차 : {worst_pos:.3f} mm")

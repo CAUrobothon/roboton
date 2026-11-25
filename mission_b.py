@@ -129,20 +129,20 @@ class Mover:
             self.arm.move_together({n: self.arm.deg_to_raw(n, q[n]) for n in ik.JOINTS}, self.check, settle)
 
     def pose(self, x, y, z, yaw, min_path_z=None, label=""):
-        self._send(ik.ik_topdown(x, y, z, yaw, self.limits), min_path_z=min_path_z, label=label)
+        self._send(ik.ik_grasp(x, y, z, yaw, self.limits), min_path_z=min_path_z, label=label)
 
     def travel_z(self, x, y, yaw) -> float:
         """그 위치에서 쓸 이동 높이 = min(상한, 수직 자세 최대 높이 - 2mm)."""
         lo, hi = GRASP_Z, TRAVEL_Z_MAX
         try:
-            ik.ik_topdown(x, y, hi, yaw, self.limits)
+            ik.ik_grasp(x, y, hi, yaw, self.limits)
             return hi
         except ik.Unreachable:
             pass
         for _ in range(12):  # 이분 탐색
             mid = (lo + hi) / 2
             try:
-                ik.ik_topdown(x, y, mid, yaw, self.limits)
+                ik.ik_grasp(x, y, mid, yaw, self.limits)
                 lo = mid
             except ik.Unreachable:
                 hi = mid
@@ -153,7 +153,7 @@ class Mover:
         n = max(1, math.ceil(abs(z_to - z_from) / DESCENT_STEP))
         for i in range(1, n + 1):
             z = z_from + (z_to - z_from) * i / n
-            self._send(ik.ik_topdown(x, y, z, yaw, self.limits), settle=0.0 if i < n else 0.2)
+            self._send(ik.ik_grasp(x, y, z, yaw, self.limits), settle=0.0 if i < n else 0.2)
 
     def gripper(self, value):
         self.est_s += 0.6
@@ -165,7 +165,7 @@ class Mover:
 
     def check_reachable(self, x, y, yaw, zs):
         for z in zs:
-            ik.ik_topdown(x, y, z, yaw, self.limits)
+            ik.ik_grasp(x, y, z, yaw, self.limits)
 
 
 def run_one(m: Mover, b: dict, color_count: dict) -> str:
