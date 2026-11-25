@@ -62,7 +62,15 @@ class StopRequested(Exception):
 
 # ── 블록 목록 ─────────────────────────────────────────────────────────────────
 def load_blocks(path: Path) -> list[dict]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    """비전 코드가 파일을 쓰는 도중에 읽으면 깨진 JSON일 수 있으므로 잠깐 기다렸다 다시 읽는다."""
+    for attempt in range(10):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            break
+        except (json.JSONDecodeError, OSError):
+            if attempt == 9:
+                raise
+            time.sleep(0.05)
     blocks = []
     for b in data:
         x, y = float(b["x"]), float(b["y"])
