@@ -1,0 +1,131 @@
+"""
+공중 위치 테스트: 좌표를 입력하면 IK로 각도를 계산해서 집게 끝(TCP)을 그 위치로 천천히 보낸다.
+집게는 수직 아래를 향한다. 도착하면 자로 집게 끝 위치를 재서 목표와 비교한다.
+
+실행 (집에서, 판 없이 책상 위):
+    python move_to.py                       # 대회 좌표계로 입력, 책상 = z 0
+    python move_to.py --frame robot         # 로봇 좌표계(X 정면, Y 왼쪽)로 입력 — 수진 님 템플릿과 같은 축
+    python move_to.py --base-z -17.5        # 대회장처럼 판(17.5mm) 위가 z=0일 때
+
+입력 예:
+    0 170 80        ← 대회 좌표 x=0, y=170(정면 170mm), z=80
+    0 170 80 30     ← 블록 회전각 30°까지
+    home            ← 시작 자세로 돌아가기
+    q               ← 시작 자세로 돌아간 뒤 토크 끄고 종료
+Ctrl+C = 그 자리에서 정지
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import ik
+from go_zero import CAL_FILE, Arm, StuckError, to_deg
+from read_calibration import MOTORS, find_port
+
+MIN_TCP_Z = 40.0     # 이 테스트에서는 집게 끝을 이보다 낮게 보내지 않음
+MIN_JOINT_Z = 25.0   # 집게 끝을 뺀 관절 중심의 최소 높이 (부품 두께 여유)
+
+
+def parse_target(text: str, frame: str):
+    parts = [float(v) for v in text.replace(",", " ").split()]
+    if len(parts) not in (3, 4):
+        raise ValueError("x y z 또는 x y z yaw 형식으로 입력하세요.")
+    a, b, z = parts[:3]
+    yaw = parts[3] if len(parts) == 4 else 0.0
+    if frame == "robot":  # X 정면, Y 왼쪽 → 대회 좌표 (x 오른쪽, y 정면)
+        a, b = -b, a
+    return a, b, z, yaw
+
+
+def check_heights(q: dict):
+    pts = ik.joint_points(q)
+    if pts["tcp"][2] < MIN_TCP_Z:
+        raise ik.Unreachable(f"집게 끝 높이 {pts['tcp'][2]:.1f}mm < {MIN_TCP_Z}mm (공중 테스트 제한)")
+    low = {n: p[2] for n, p in pts.items() if n not in ("tcp", "shoulder_pan") and p[2] < MIN_JOINT_Z}
+    if low:
+        raise ik.Unreachable("관절이 너무 낮음: " + ", ".join(f"{n} z={z:.1f}" for n, z in low.items()))
+    return pts
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--port")
+    parser.add_argument("--speed", type=float, default=5.0, help="가장 많이 움직이는 관절 속도 (도/초, 기본 5)")
+    parser.add_argument("--frame", choices=["world", "robot"], default="world",
+                        help="world: 대회 좌표(x 오른쪽, y 정면) / robot: X 정면, Y 왼쪽")
+    parser.add_argument("--base-z", type=float, default=0.0,
+                        help="좌표 z=0 기준에서 로봇 베이스 바닥의 높이. 책상 위 연습 0, 대회장(판 위가 0) -17.5")
+    args = parser.parse_args()
+    if not 0 < args.speed <= 30:
+        sys.exit("--speed 는 0보다 크고 30 이하로 지정하세요.")
+
+    ik.BASE_BOTTOM_Z = args.base_z
+    limits = ik.Limits.from_calibration()
+    cal = json.loads(CAL_FILE.read_text(encoding="utf-8"))
+    arm = Arm(args.port or find_port(), cal, args.speed)
+    names = ik.JOINTS  # 그리퍼(6번)는 움직이지 않음
+
+    print(f"좌표계: {'대회 (x 오른쪽, y 정면)' if args.frame == 'world' else '로봇 (X 정면, Y 왼쪽)'}, "
+          f"베이스 바닥 z = {args.base_z} mm, 속도 {args.speed}°/s")
+    try:
+        arm.check_status()
+        print("\n현재 각도:")
+        arm.print_angles()
+        start = {n: arm.present(n) for n in names}
+        input("\n⚠️ 주변을 비우고 손을 팔 근처에 두세요. Enter → 현재 자세로 고정...")
+        arm.hold_all()
+        print("고정 완료.")
+
+        while True:
+            text = input("\n목표 (x y z [yaw] / home / q): ").strip().lower()
+            if text == "q":
+                break
+            if text == "home":
+                print("시작 자세로 이동 중...")
+                arm.move_together(start)
+                continue
+            try:
+                x, y, z, yaw = parse_target(text, args.frame)
+                q = ik.ik_topdown(x, y, z, yaw, limits)
+                pts = check_heights(q)
+            except (ValueError, ik.Unreachable) as e:
+                print(f"  ✗ {e}")
+                continue
+
+            print(f"  대회 좌표 목표: x={x:.1f}, y={y:.1f}, z={z:.1f}, yaw={yaw:.1f}")
+            for n in names:
+                print(f"    {n:<14} {to_deg(arm.present(n), cal[n]):+8.2f}° → {q[n]:+8.2f}°")
+            lowest = min((p[2], n) for n, p in pts.items() if n != "tcp")
+            print(f"  가장 낮은 관절: {lowest[1]} z={lowest[0]:.1f}mm")
+            if input("  Enter=이동, 다른 키=취소: ").strip():
+                continue
+
+            arm.move_together({n: arm.deg_to_raw(n, q[n]) for n in names})
+            now = {n: to_deg(arm.present(n), cal[n]) for n in names}
+            reached = ik.fk(now)["tcp"]
+            print("  도착. 실제 각도로 계산한 집게 끝 위치 (대회 좌표):")
+            print(f"    x={reached[0]:.1f}, y={reached[1]:.1f}, z={reached[2]:.1f}  "
+                  f"(목표와 차이 {((reached[0]-x)**2 + (reached[1]-y)**2 + (reached[2]-z)**2) ** 0.5:.1f}mm)")
+            print("  → 자로 집게 끝의 실제 위치와 높이를 재서 비교하세요.")
+
+        print("시작 자세로 돌아가는 중...")
+        arm.move_together(start)
+        input("⚠️ 팔을 받친 뒤 Enter → 토크를 끕니다...")
+        if arm.release_all():
+            print("토크 꺼짐. 끝.")
+
+    except (KeyboardInterrupt, StuckError, IOError) as e:
+        arm.hold_here()
+        reason = "Ctrl+C" if isinstance(e, KeyboardInterrupt) else str(e)
+        print(f"\n\n정지 ({reason})")
+        print("현재 자세에서 멈췄습니다. ⚠️ 팔을 받친 상태에서 토크 끄기: python go_zero.py --release")
+    finally:
+        arm.close()
+
+
+if __name__ == "__main__":
+    main()
