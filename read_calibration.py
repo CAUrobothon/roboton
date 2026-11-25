@@ -7,6 +7,7 @@ SO-101 모터에 저장된 캘리브레이션 값을 읽어서 LeRobot 형식 JS
     python read_calibration.py                 # USB 포트 자동 찾기
     python read_calibration.py --port COM5     # 포트 직접 지정
     python read_calibration.py --id my_arm     # 저장할 파일 이름(=LeRobot id)
+    python read_calibration.py --watch         # 저장 없이 현재 각도 실시간 표시 (0° 자세 찾기)
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 import scservo_sdk as scs
@@ -83,11 +85,39 @@ def read(packet, port, motor_id: int, addr: tuple[int, int]) -> int:
     return value
 
 
+def watch(packet, port, calibration: dict):
+    """현재 각도를 계속 읽어서 표시한다. 읽기만 하므로 팔은 손으로 움직일 수 있다."""
+    if len(calibration) != len(MOTORS):
+        sys.exit("일부 모터가 응답하지 않아 실시간 표시를 시작할 수 없습니다.")
+    print("실시간 각도 표시 중. 팔을 손으로 천천히 움직이세요. 종료: Ctrl+C")
+    time.sleep(1.5)
+    try:
+        while True:
+            lines = ["\033[H\033[J실시간 각도 (LeRobot 기준, 범위 가운데 = 0°)   종료: Ctrl+C", ""]
+            for name, motor_id in MOTORS:
+                cal = calibration[name]
+                present = read(packet, port, motor_id, ADDR_PRESENT_POS)
+                lo, hi = cal["range_min"], cal["range_max"]
+                if name == "gripper":
+                    value = (present - lo) / max(hi - lo, 1) * 100
+                    lines.append(f"  {motor_id} {name:<14} {value:7.1f}  (0~100)")
+                    continue
+                deg = (present - (lo + hi) / 2) * 360 / MAX_RES
+                mark = "  ◀ 0° 근처" if abs(deg) < 1.0 else ""
+                lines.append(f"  {motor_id} {name:<14} {deg:+8.2f}°{mark}")
+            print("\n".join(lines), flush=True)
+            time.sleep(0.1)
+    except KeyboardInterrupt:
+        print("\n종료")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", help="예: COM5 (생략하면 자동)")
     parser.add_argument("--id", default="roboton_follower", help="저장할 캘리브레이션 이름 (LeRobot의 --robot.id)")
     parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parent / "calibration")
+    parser.add_argument("--watch", action="store_true",
+                        help="파일 저장 없이 현재 각도를 실시간 표시 (팔을 손으로 움직여 0° 자세 찾기)")
     args = parser.parse_args()
 
     port_name = args.port or find_port()
@@ -133,6 +163,9 @@ def main():
                 "range_min": range_min,
                 "range_max": range_max,
             }
+        if args.watch:
+            watch(packet, port, calibration)
+            return
     finally:
         port.closePort()
 
