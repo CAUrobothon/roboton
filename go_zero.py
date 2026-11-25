@@ -93,12 +93,23 @@ class Arm:
     def goal(self, name: str, raw: float):
         cal = self.cal[name]
         raw = int(round(min(max(raw, cal["range_min"]), cal["range_max"])))  # 범위 밖으로 절대 안 나감
-        write(self.packet, self.port, self.ids[name], ADDR_GOAL_POS, raw, 2)
+        # 그리퍼는 블록을 꽉 쥐면 과부하 플래그가 켜지는 게 정상 → 플래그를 무시하고 계속 명령
+        write(self.packet, self.port, self.ids[name], ADDR_GOAL_POS, raw, 2, ignore_status=(name == "gripper"))
+
+    def gripper_to_raw(self, value_0_100: float) -> float:
+        cal = self.cal["gripper"]
+        return cal["range_min"] + value_0_100 / 100 * (cal["range_max"] - cal["range_min"])
+
+    def gripper_value(self) -> float:
+        cal = self.cal["gripper"]
+        return (self.present("gripper") - cal["range_min"]) / (cal["range_max"] - cal["range_min"]) * 100
 
     def check_status(self):
         """과부하 등 오류 플래그가 남아 있는 모터가 있으면 시작하지 않는다."""
         bad = []
         for name, motor_id in MOTORS:
+            if name == "gripper":  # 그리퍼는 블록을 쥐면 플래그가 켜질 수 있어 검사에서 제외
+                continue
             status = read_any(self.packet, self.port, motor_id, (ADDR_STATUS, 1))
             if status:
                 bad.append(f"{name}(ID {motor_id}, status={status})")
@@ -154,24 +165,32 @@ class Arm:
         cal = self.cal[name]
         return (cal["range_min"] + cal["range_max"]) / 2 + deg * MAX_RES / 360
 
-    def move_together(self, targets_raw: dict):
-        """여러 관절을 동시에 출발·동시에 도착하도록 천천히 이동 (가장 많이 움직이는 관절이 speed°/s)."""
+    def move_together(self, targets_raw: dict, check=None, settle: float = 0.5):
+        """
+        여러 관절을 동시에 출발·동시에 도착하도록 천천히 이동 (가장 많이 움직이는 관절이 speed°/s).
+        check: 매 스텝 호출되는 함수 — 예외를 던지면 그 자리에서 멈춘다 (q 키, 시간 초과 등).
+        그리퍼는 물체를 잡으면 목표에 못 미치는 게 정상이므로 막힘 감지에서 뺀다.
+        """
         start = {n: self.present(n) for n in targets_raw}
         biggest = max(abs(targets_raw[n] - start[n]) for n in targets_raw)
         step_raw = self.speed * STEP_S * MAX_RES / 360
         steps = max(1, int(biggest / step_raw))
         limit_raw = FOLLOW_LIMIT_DEG * MAX_RES / 360
         for i in range(1, steps + 1):
+            if check:
+                check()
             goals = {n: start[n] + (targets_raw[n] - start[n]) * i / steps for n in targets_raw}
             for n, g in goals.items():
                 self.goal(n, g)
             time.sleep(STEP_S)
             if i % 10 == 0:
                 for n, g in goals.items():
+                    if n == "gripper":
+                        continue
                     lag = abs(g - self.present(n))
                     if lag > limit_raw:
                         raise StuckError(f"{n}이(가) 목표보다 {lag * 360 / MAX_RES:.1f}° 뒤처짐 — 어딘가 걸렸거나 힘이 부족합니다")
-        time.sleep(0.5)  # 도착 대기
+        time.sleep(settle)  # 도착 대기
 
     def print_angles(self):
         for name, _ in MOTORS:
