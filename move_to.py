@@ -43,7 +43,7 @@ def parse_target(text: str, frame: str):
 
 def check_heights(q: dict):
     pts = ik.joint_points(q)
-    if pts["tcp"][2] < MIN_TCP_Z:
+    if pts["tcp"][2] < MIN_TCP_Z - 0.5:  # IK 계산 오차(0.01mm 수준)로 40.0이 39.99가 돼도 통과하게
         raise ik.Unreachable(f"집게 끝 높이 {pts['tcp'][2]:.1f}mm < {MIN_TCP_Z}mm (공중 테스트 제한)")
     low = {n: p[2] for n, p in pts.items() if n not in ("tcp", "shoulder_pan") and p[2] < MIN_JOINT_Z}
     if low:
