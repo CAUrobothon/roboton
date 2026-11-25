@@ -1,0 +1,285 @@
+"""
+SO-101 역기구학(IK) — 블록을 위에서 수직으로 집는 자세 전용.
+
+입력  : 대회 좌표계 (x, y, z) [mm] + 블록 회전각 yaw [deg]
+        대회 좌표계 = 원점: 로봇 1번 회전축 / +x: 오른쪽 / +y: 기둥 쪽(로봇 정면) / z=0: 경기장 판 윗면
+출력  : 모터 1~5 각도 [deg] (LeRobot 기준: 캘리브레이션 범위의 가운데 = 0°)
+
+근거  : TheRobotStudio/SO-ARM100 Simulation/SO101/so101_new_calib.urdf 의 관절 값
+가정  : (1) LeRobot 각도의 0°와 부호가 URDF와 같다 → 0° 자세 사진과 일치 확인. 부호는 손으로 한 번 더 확인할 것
+        (2) 집게 끝 기준점(TCP) = URDF gripper_frame_link
+        (3) 로봇 베이스 바닥이 대회 z = BASE_BOTTOM_Z 에 있다 (경기장 판 17.5mm 아래 책상 위라고 가정)
+
+실행하면 자체 검증(미션 B 전 구역에서 IK → FK 왕복 오차)을 한다:
+    python ik.py
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+# ── 설치 조건 (대회장/집에 따라 바꿀 값) ─────────────────────────────────────────
+BASE_BOTTOM_Z = -17.5   # 대회 좌표계에서 로봇 베이스 바닥의 z [mm]. 판 없이 책상에서 연습하면 0.0
+LIMIT_MARGIN_DEG = 3.0  # 캘리브레이션 한계에서 이만큼 안쪽까지만 사용 (팀원 "권장 범위"와 같음)
+CAL_FILE = Path(__file__).resolve().parent / "calibration" / "roboton_follower.json"
+MAX_RES = 4095
+
+JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
+
+# ── URDF (so101_new_calib.urdf) 관절 원점: (xyz [m], rpy [rad]) ──────────────────────
+_URDF = [
+    ("shoulder_pan", [0.0388353, -8.97657e-09, 0.0624], [3.14159, 4.18253e-17, -3.14159]),
+    ("shoulder_lift", [-0.0303992, -0.0182778, -0.0542], [-1.5708, -1.5708, 0]),
+    ("elbow_flex", [-0.11257, -0.028, 1.73763e-16], [-3.63608e-16, 8.74301e-16, 1.5708]),
+    ("wrist_flex", [-0.1349, 0.0052, 3.62355e-17], [4.02456e-15, 8.67362e-16, -1.5708]),
+    ("wrist_roll", [5.55112e-17, -0.0611, 0.0181], [1.5708, 0.0486795, 3.14159]),
+]
+_TCP = ([-0.0079, -0.000218121, -0.0981274], [0, 3.14159, 0])          # gripper_frame_joint
+_JAW = ([0.0202, 0.0188, -0.0234], [1.5708, -5.24284e-08, -1.41553e-15])  # gripper 관절 (움직이는 집게 회전축)
+
+
+def _rpy(r, p, y):
+    cr, sr, cp, sp, cy, sy = math.cos(r), math.sin(r), math.cos(p), math.sin(p), math.cos(y), math.sin(y)
+    return np.array([[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                     [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                     [-sp, cp * sr, cp * cr]])
+
+
+def _tf(xyz, rpy):
+    m = np.eye(4)
+    m[:3, :3] = _rpy(*rpy)
+    m[:3, 3] = np.asarray(xyz) * 1000.0  # m → mm
+    return m
+
+
+def _rz(deg):
+    m = np.eye(4)
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    m[:2, :2] = [[c, -s], [s, c]]
+    return m
+
+
+_PAN_AXIS_X = _URDF[0][1][0] * 1000.0  # base_link 원점(베이스 바닥)에서 1번 회전축까지 앞쪽 거리 = 38.84mm
+
+
+# ── 좌표계 변환 ─────────────────────────────────────────────────────────────────
+# 로봇 좌표계(URDF base_link를 1번 회전축으로 옮긴 것): +X 로봇 정면, +Y 로봇 왼쪽, +Z 위, z=0 베이스 바닥
+def world_to_robot(x, y, z):
+    """대회 좌표 → 로봇 좌표. 로봇 정면 = 대회 +y, 로봇 왼쪽 = 대회 -x."""
+    return np.array([y, -x, z - BASE_BOTTOM_Z])
+
+
+def robot_to_world(p):
+    return np.array([-p[1], p[0], p[2] + BASE_BOTTOM_Z])
+
+
+# ── 정기구학 (FK): 모터 각도 → 집게 끝 위치 ──────────────────────────────────────────
+def fk(q_deg: dict) -> dict:
+    """URDF 그대로 계산. 반환: 대회 좌표계의 TCP 위치, 집게 방향, 집게 닫히는 방향."""
+    m = np.eye(4)
+    m[0, 3] = -_PAN_AXIS_X  # 원점을 1번 회전축으로
+    frames = {}
+    for name, xyz, rpy in _URDF:
+        m = m @ _tf(xyz, rpy) @ _rz(q_deg.get(name, 0.0))
+        frames[name] = m.copy()
+    grip = frames["wrist_roll"]
+    tcp = grip @ _tf(*_TCP)
+    roll_axis = grip[:3, 2]                         # 손목 회전축 (집게가 뻗은 방향과 평행)
+    jaw_axis = (grip @ _tf(*_JAW))[:3, 2]           # 움직이는 집게의 경첩 축
+    point = -roll_axis if np.dot(-roll_axis, tcp[:3, 3] - grip[:3, 3]) > 0 else roll_axis
+    close_dir = np.cross(jaw_axis, point)           # 집게가 닫히는 방향
+    to_world = lambda v: np.array([-v[1], v[0], v[2]])  # 방향 벡터 회전만
+    return {
+        "tcp": robot_to_world(tcp[:3, 3]),
+        "pointing": to_world(point),
+        "close_dir": to_world(close_dir / np.linalg.norm(close_dir)),
+    }
+
+
+def joint_points(q_deg: dict) -> dict:
+    """각 관절 중심과 TCP의 대회 좌표 위치 — 바닥과 너무 가까운지 검사할 때 사용."""
+    m = np.eye(4)
+    m[0, 3] = -_PAN_AXIS_X
+    out = {}
+    for name, xyz, rpy in _URDF:
+        m = m @ _tf(xyz, rpy)
+        out[name] = robot_to_world(m[:3, 3])
+        m = m @ _rz(q_deg.get(name, 0.0))
+    out["tcp"] = robot_to_world((m @ _tf(*_TCP))[:3, 3])
+    return out
+
+
+# ── 평면 IK에 쓰는 상수 (URDF 0° 자세에서 계산) ───────────────────────────────────────
+def _planar_constants():
+    m = np.eye(4)
+    m[0, 3] = -_PAN_AXIS_X
+    pts = {}
+    for name, xyz, rpy in _URDF:
+        m = m @ _tf(xyz, rpy)
+        pts[name] = m[:3, 3].copy()
+    tcp = (m @ _tf(*_TCP))[:3, 3]
+    s = pts["shoulder_lift"]
+    up = pts["elbow_flex"] - s
+    fo = pts["wrist_flex"] - pts["elbow_flex"]
+    gr = tcp - pts["wrist_flex"]
+    ang = lambda v: math.degrees(math.atan2(v[2], v[0]))
+    return dict(
+        S=(s[0], s[2]),                            # 2번 축 위치 (앞쪽, 높이)
+        L1=math.hypot(up[0], up[2]), A1=ang(up),   # 위팔 길이, 0°일 때 각도
+        L2=math.hypot(fo[0], fo[2]), A2=ang(fo),   # 아래팔
+        G=(gr[0], gr[2]),                          # 손목축 → TCP (평면 성분, 0°일 때)
+    )
+
+
+PC = _planar_constants()
+
+
+class Unreachable(ValueError):
+    pass
+
+
+@dataclass
+class Limits:
+    lo: dict
+    hi: dict
+
+    @classmethod
+    def from_calibration(cls, path: Path = CAL_FILE, margin: float = LIMIT_MARGIN_DEG):
+        cal = json.loads(path.read_text(encoding="utf-8"))
+        lo, hi = {}, {}
+        for name in JOINTS:
+            half = (cal[name]["range_max"] - cal[name]["range_min"]) / 2 * 360 / MAX_RES
+            lo[name], hi[name] = -half + margin, half - margin
+        return cls(lo, hi)
+
+    def check(self, q: dict):
+        bad = [f"{n} {q[n]:+.1f}° (허용 {self.lo[n]:+.1f}~{self.hi[n]:+.1f})"
+               for n in JOINTS if not self.lo[n] <= q[n] <= self.hi[n]]
+        if bad:
+            raise Unreachable("관절 한계 초과: " + ", ".join(bad))
+
+
+def _wrap90(a):
+    """정육면체는 90°마다 같은 모양 → -45~45로 접는다."""
+    return (a + 45.0) % 90.0 - 45.0
+
+
+def ik_topdown(x: float, y: float, z: float, yaw_deg: float = 0.0, limits: Limits | None = None,
+               tol_mm: float = 0.01) -> dict:
+    """
+    집게를 수직 아래로 향하게 하고 TCP를 대회 좌표 (x, y, z)에 둔다.
+    yaw_deg: 블록 한 면의 방향(대회 좌표계, 반시계 +). 집게가 그 면을 마주 보고 닫히도록 손목을 돌린다.
+
+    TCP가 손목 회전축에서 7.9mm 떨어져 있어서 손목을 돌리면 TCP가 조금 움직인다.
+    → 평면 해를 구한 뒤 FK로 오차를 재서 목표를 보정하는 것을 반복한다 (보통 2~3회).
+    """
+    target = np.array([x, y, z], dtype=float)
+    aim = target.copy()
+    for _ in range(10):
+        q = _ik_once(*aim, yaw_deg)
+        err = fk(q)["tcp"] - target
+        if np.linalg.norm(err) < tol_mm:
+            break
+        aim -= err
+    else:
+        raise Unreachable(f"보정이 수렴하지 않음 (남은 오차 {np.linalg.norm(err):.2f}mm)")
+    if limits is not None:
+        limits.check(q)
+    return q
+
+
+def _ik_once(x: float, y: float, z: float, yaw_deg: float) -> dict:
+    p = world_to_robot(x, y, z)
+
+    # 1번: 위에서 봤을 때 방향. URDF에서 +회전은 로봇 오른쪽(-Y)으로 돈다 → 부호 반대
+    pan = -math.degrees(math.atan2(p[1], p[0]))
+    r = math.hypot(p[0], p[1])
+
+    # 손목 회전축이 수직(아래)이 되도록: 2+3+4번 합 = 90°
+    # 그때 손목축 → TCP 벡터는 0°일 때 벡터를 시계방향 90° 돌린 것
+    gx, gz = PC["G"]
+    wx = r - gz            # G를 시계방향 90° 회전 = (gz, -gx) → 손목점 = TCP - 회전된 G
+    wz = p[2] + gx
+    sx, sz = PC["S"]
+    dx, dz = wx - sx, wz - sz
+    d = math.hypot(dx, dz)
+    L1, L2 = PC["L1"], PC["L2"]
+    if d > L1 + L2 or d < abs(L1 - L2):
+        raise Unreachable(f"팔이 닿지 않음 (필요 {d:.1f}mm, 가능 {abs(L1 - L2):.1f}~{L1 + L2:.1f}mm)")
+
+    # 2링크: 팔꿈치가 위로 가는 해
+    gamma = math.degrees(math.acos((L1 ** 2 + d ** 2 - L2 ** 2) / (2 * L1 * d)))
+    a_up = math.degrees(math.atan2(dz, dx)) + gamma
+    ex = sx + L1 * math.cos(math.radians(a_up))
+    ez = sz + L1 * math.sin(math.radians(a_up))
+    a_fo = math.degrees(math.atan2(wz - ez, wx - ex))
+
+    q2 = PC["A1"] - a_up               # +회전 = 아래쪽(시계방향)
+    q3 = (PC["A2"] - a_fo) - q2
+    q4 = 90.0 - q2 - q3
+
+    q = {"shoulder_pan": pan, "shoulder_lift": q2, "elbow_flex": q3, "wrist_flex": q4, "wrist_roll": 0.0}
+    q["wrist_roll"] = _solve_roll(q, yaw_deg)
+    return q
+
+
+def _solve_roll(q: dict, yaw_deg: float) -> float:
+    """손목 회전 0°와 +1°에서 집게 닫히는 방향을 FK로 재서, 블록 면에 맞는 각도를 구한다."""
+    def close_angle(roll):
+        c = fk({**q, "wrist_roll": roll})["close_dir"]
+        return math.degrees(math.atan2(c[1], c[0]))
+    a0 = close_angle(0.0)
+    sign = 1.0 if _wrap90(close_angle(1.0) - a0) > 0 else -1.0
+    return _wrap90(yaw_deg - a0) * sign
+
+
+# ── 자체 검증 ───────────────────────────────────────────────────────────────────
+def _self_test():
+    np.set_printoptions(precision=2, suppress=True)
+    limits = Limits.from_calibration()
+    print("URDF 평면 상수:", {k: (tuple(round(x, 2) for x in v) if isinstance(v, tuple) else round(v, 2)) for k, v in PC.items()})
+    print(f"베이스 바닥 z = {BASE_BOTTOM_Z} mm (대회 좌표)\n")
+
+    # 1) 0° 자세 FK
+    z0 = fk({})
+    print("0° 자세 TCP (대회 좌표):", z0["tcp"], " 집게 방향:", z0["pointing"])
+
+    # 2) 미션 B 블록 구역 전체: 반경 90~250, 각도 90~180°, 블록 중심 높이 12.5
+    worst_pos, worst_tilt, worst_yaw, fails = 0.0, 0.0, 0.0, []
+    count = 0
+    for R in range(90, 251, 10):
+        for th in range(90, 181, 5):
+            for yaw in (0, 17, -30, 44):
+                x, y, z = R * math.cos(math.radians(th)), R * math.sin(math.radians(th)), 12.5
+                try:
+                    q = ik_topdown(x, y, z, yaw, limits)
+                except Unreachable as e:
+                    fails.append((R, th, str(e)))
+                    continue
+                f = fk(q)
+                count += 1
+                worst_pos = max(worst_pos, float(np.linalg.norm(f["tcp"] - [x, y, z])))
+                worst_tilt = max(worst_tilt, math.degrees(math.acos(min(1, -f["pointing"][2]))))
+                ca = math.degrees(math.atan2(f["close_dir"][1], f["close_dir"][0]))
+                worst_yaw = max(worst_yaw, abs(_wrap90(ca - yaw)))
+    print(f"\n미션 B 구역 {count}개 자세 검증 (IK → FK 왕복)")
+    print(f"  최대 위치 오차 : {worst_pos:.3f} mm")
+    print(f"  최대 수직 기울기: {worst_tilt:.3f}°")
+    print(f"  최대 집게 방향 오차: {worst_yaw:.3f}°")
+    uniq = sorted({(R, th) for R, th, _ in fails})
+    print(f"  도달 불가: {len(uniq)}곳" + (f" 예: R={uniq[0][0]}, {uniq[0][1]}° → {fails[0][2]}" if fails else ""))
+
+    # 3) 예시
+    print("\n예시: 블록 (x=-100, y=100, z=12.5), yaw=0°")
+    q = ik_topdown(-100, 100, 12.5, 0, limits)
+    for n in JOINTS:
+        print(f"  {n:<14} {q[n]:+8.2f}°")
+
+
+if __name__ == "__main__":
+    _self_test()
