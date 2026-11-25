@@ -115,7 +115,7 @@ class Mover:
         self.est_s = 0.0
         self.warnings: list[str] = []
 
-    def _send(self, q: dict, settle=0.15, min_path_z: float | None = None, label=""):
+    def _send(self, q: dict, settle=0.15, min_path_z: float | None = None, label="", gripper: float | None = None):
         if self.q is not None:
             biggest = max(abs(q[n] - self.q[n]) for n in ik.JOINTS)
             self.est_s += biggest / self.speed + settle
@@ -126,10 +126,14 @@ class Mover:
                     self.warnings.append(f"{label}: 이동 중 집게 끝이 z={low:.0f}mm까지 내려감 (기준 {min_path_z:.0f})")
         self.q = q
         if self.arm:
-            self.arm.move_together({n: self.arm.deg_to_raw(n, q[n]) for n in ik.JOINTS}, self.check, settle)
+            targets = {n: self.arm.deg_to_raw(n, q[n]) for n in ik.JOINTS}
+            if gripper is not None:  # 이동하면서 그리퍼도 같이 움직이기
+                targets["gripper"] = self.arm.gripper_to_raw(gripper)
+            self.arm.move_together(targets, self.check, settle)
 
-    def pose(self, x, y, z, yaw, min_path_z=None, label=""):
-        self._send(ik.ik_grasp(x, y, z, yaw, self.limits), min_path_z=min_path_z, label=label)
+    def pose(self, x, y, z, yaw, min_path_z=None, label="", gripper=None):
+        """(x, y) = 블록 중심. 5개 관절(손목 회전 = yaw 포함)과 그리퍼를 한 번에 동시에 움직인다."""
+        self._send(ik.ik_grasp(x, y, z, yaw, self.limits), min_path_z=min_path_z, label=label, gripper=gripper)
 
     def travel_z(self, x, y, yaw) -> float:
         """그 위치에서 쓸 이동 높이 = min(상한, 수직 자세 최대 높이 - 2mm)."""
@@ -178,8 +182,7 @@ def run_one(m: Mover, b: dict, color_count: dict) -> str:
     if tz - BLOCK / 2 < BLOCK + 5:
         raise ik.Unreachable(f"이 위치에서는 블록을 들고 다른 블록 위로 지나갈 높이({tz:.0f}mm)가 안 나옴")
 
-    m.gripper(GRIPPER_OPEN)
-    m.pose(x, y, tz, yaw, label="블록 위로")          # 블록 위
+    m.pose(x, y, tz, yaw, label="블록 위로", gripper=GRIPPER_OPEN)  # 블록 위로 가면서 yaw 맞추고 그리퍼 열기
     m.vertical(x, y, tz, GRASP_Z, yaw)                # 수직 하강
     m.gripper(GRIPPER_CLOSE)
     if not m.holding():
