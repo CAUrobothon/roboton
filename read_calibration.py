@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -116,6 +117,13 @@ def watch(packet, port, calibration: dict):
                       f"  x {t[0]:+7.1f} mm   y {t[1]:+7.1f} mm   z {t[2]:+7.1f} mm",
                       f"  집게 방향 (x, y, z) = ({d[0]:+.2f}, {d[1]:+.2f}, {d[2]:+.2f})"
                       + ("  ◀ 수직 아래" if d[2] < -0.99 else "")]
+            o = f["open_dir"][:2]
+            o = o / max(float((o[0] ** 2 + o[1] ** 2) ** 0.5), 1e-9)
+            bx, by = t[0] + ik.GRASP_OFFSET_MM * o[0], t[1] + ik.GRASP_OFFSET_MM * o[1]
+            yaw = (math.degrees(math.atan2(o[1], o[0])) + 45) % 90 - 45
+            lines += ["", f"이 자세로 잡는다면 (그립 오프셋 {ik.GRASP_OFFSET_MM:.0f}mm 기준)",
+                      f"  블록 중심 x {bx:+7.1f} mm   y {by:+7.1f} mm   블록 회전각 {yaw:+5.1f}°",
+                      "  → 실제 블록 위치와 비교하세요 (차이 = 로봇 쪽 오차)"]
             print("\n".join(lines), flush=True)
             time.sleep(0.1)
     except KeyboardInterrupt:
