@@ -187,7 +187,13 @@ def run_one(m: Mover, b: dict, color_count: dict) -> str:
         m.vertical(x, y, GRASP_Z, tz, yaw)
         return "놓침"
     m.vertical(x, y, GRASP_Z, tz, yaw)                # 수직 상승
+    if not m.holding():                               # 들어 올리다 미끄러져 떨어졌는지
+        m.gripper(GRIPPER_OPEN)
+        return "들다 떨어뜨림"
     m.pose(dx, dy, dz, dyaw, min_path_z=MIN_PATH_Z, label=f"{b['color']} 바구니로")  # 블록 들고 이동
+    if not m.holding():                               # 옮기는 중에 떨어졌는지
+        m.gripper(GRIPPER_OPEN)
+        return "옮기다 떨어뜨림"
     m.vertical(dx, dy, dz, DROP_Z, dyaw)
     m.gripper(GRIPPER_OPEN)
     m.vertical(dx, dy, DROP_Z, dz, dyaw)
