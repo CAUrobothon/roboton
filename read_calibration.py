@@ -89,11 +89,15 @@ def watch(packet, port, calibration: dict):
     """현재 각도를 계속 읽어서 표시한다. 읽기만 하므로 팔은 손으로 움직일 수 있다."""
     if len(calibration) != len(MOTORS):
         sys.exit("일부 모터가 응답하지 않아 실시간 표시를 시작할 수 없습니다.")
+    import ik  # FK로 집게 끝 위치 계산
+
+    ik.BASE_BOTTOM_Z = 0.0  # 베이스 바닥 = 높이 0
     print("실시간 각도 표시 중. 팔을 손으로 천천히 움직이세요. 종료: Ctrl+C")
     time.sleep(1.5)
     try:
         while True:
             lines = ["\033[H\033[J실시간 각도 (LeRobot 기준, 범위 가운데 = 0°)   종료: Ctrl+C", ""]
+            q = {}
             for name, motor_id in MOTORS:
                 cal = calibration[name]
                 present = read(packet, port, motor_id, ADDR_PRESENT_POS)
@@ -103,8 +107,15 @@ def watch(packet, port, calibration: dict):
                     lines.append(f"  {motor_id} {name:<14} {value:7.1f}  (0~100)")
                     continue
                 deg = (present - (lo + hi) / 2) * 360 / MAX_RES
+                q[name] = deg
                 mark = "  ◀ 0° 근처" if abs(deg) < 1.0 else ""
                 lines.append(f"  {motor_id} {name:<14} {deg:+8.2f}°{mark}")
+            f = ik.fk(q)
+            t, d = f["tcp"], f["pointing"]
+            lines += ["", "집게 끝 위치 (FK, 원점 = 1번 회전축, 높이 0 = 베이스 바닥)",
+                      f"  정면 X {t[1]:+7.1f} mm   왼쪽 Y {-t[0]:+7.1f} mm   높이 Z {t[2]:+7.1f} mm",
+                      f"  집게 방향 (정면, 왼쪽, 위) = ({d[1]:+.2f}, {-d[0]:+.2f}, {d[2]:+.2f})"
+                      + ("  ◀ 수직 아래" if d[2] < -0.99 else "")]
             print("\n".join(lines), flush=True)
             time.sleep(0.1)
     except KeyboardInterrupt:
