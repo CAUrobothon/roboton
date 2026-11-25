@@ -112,9 +112,9 @@ def watch(packet, port, calibration: dict):
                 lines.append(f"  {motor_id} {name:<14} {deg:+8.2f}°{mark}")
             f = ik.fk(q)
             t, d = f["tcp"], f["pointing"]
-            lines += ["", "집게 끝 위치 (FK, 원점 = 1번 회전축, 높이 0 = 베이스 바닥)",
-                      f"  정면 X {t[1]:+7.1f} mm   왼쪽 Y {-t[0]:+7.1f} mm   높이 Z {t[2]:+7.1f} mm",
-                      f"  집게 방향 (정면, 왼쪽, 위) = ({d[1]:+.2f}, {-d[0]:+.2f}, {d[2]:+.2f})"
+            lines += ["", "집게 끝 위치 (FK, 규정 좌표계: 원점 = 1번 회전축, +x 오른쪽, +y 기둥 쪽, z 0 = 베이스 바닥)",
+                      f"  x {t[0]:+7.1f} mm   y {t[1]:+7.1f} mm   z {t[2]:+7.1f} mm",
+                      f"  집게 방향 (x, y, z) = ({d[0]:+.2f}, {d[1]:+.2f}, {d[2]:+.2f})"
                       + ("  ◀ 수직 아래" if d[2] < -0.99 else "")]
             print("\n".join(lines), flush=True)
             time.sleep(0.1)

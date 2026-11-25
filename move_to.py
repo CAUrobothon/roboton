@@ -2,14 +2,17 @@
 공중 위치 테스트: 좌표를 입력하면 IK로 각도를 계산해서 집게 끝(TCP)을 그 위치로 천천히 보낸다.
 집게는 수직 아래를 향한다. 도착하면 자로 집게 끝 위치를 재서 목표와 비교한다.
 
+좌표 = 규정 좌표계 (원점: 1번 회전축 중심 / +x 오른쪽 / +y 기둥 쪽 = 로봇 정면 / z 위)
+
 실행 (집에서, 판 없이 책상 위):
-    python move_to.py                       # 대회 좌표계로 입력, 책상 = z 0
-    python move_to.py --frame robot         # 로봇 좌표계(X 정면, Y 왼쪽)로 입력 — 수진 님 템플릿과 같은 축
-    python move_to.py --base-z -17.5        # 대회장처럼 판(17.5mm) 위가 z=0일 때
+    python move_to.py --base-z 0 --min-z 10   # 책상 = z 0
+    python move_to.py                         # 대회장처럼 판 윗면 = z 0 (베이스 바닥 -17.5)
+    (--frame robot: 옛 팀 템플릿용 X 정면·Y 왼쪽 입력. 새 작업에는 쓰지 않음)
 
 입력 예:
-    0 170 80        ← 대회 좌표 x=0, y=170(정면 170mm), z=80
-    0 170 80 30     ← 블록 회전각 30°까지
+    0 170 40        ← 기둥 쪽 170mm, 높이 40
+    -50 120 40      ← 기둥 쪽 120, 왼쪽 50 (미션 B 블록 구역은 x < 0)
+    -50 120 40 30   ← 블록 회전각 30°까지
     home            ← 시작 자세로 돌아가기
     q               ← 시작 자세로 돌아간 뒤 토크 끄고 종료
 Ctrl+C = 그 자리에서 정지
@@ -56,7 +59,7 @@ def main():
     parser.add_argument("--port")
     parser.add_argument("--speed", type=float, default=5.0, help="가장 많이 움직이는 관절 속도 (도/초, 기본 5)")
     parser.add_argument("--frame", choices=["world", "robot"], default="world",
-                        help="world: 대회 좌표(x 오른쪽, y 정면) / robot: X 정면, Y 왼쪽")
+                        help="world(기본, 규정): x 오른쪽, y 기둥 쪽 / robot: 옛 팀 템플릿용 X 정면, Y 왼쪽")
     parser.add_argument("--base-z", type=float, default=0.0,
                         help="좌표 z=0 기준에서 로봇 베이스 바닥의 높이. 책상 위 연습 0, 대회장(판 위가 0) -17.5")
     parser.add_argument("--min-z", type=float, default=MIN_TCP_Z,
