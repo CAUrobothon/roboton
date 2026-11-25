@@ -14,6 +14,7 @@
     -50 120 40      ← 기둥 쪽 120, 왼쪽 50 (미션 B 블록 구역은 x < 0)
     -50 120 40 30   ← 블록 회전각 30°까지
     open / close    ← 그리퍼 열기(35) / 닫기(8)
+    open 50         ← 그리퍼를 원하는 값(0~100)으로. close 0 = 끝까지 닫기
     home            ← 시작 자세로 돌아가기
 
 블록 잡기 테스트:
@@ -110,16 +111,26 @@ def main():
         holding = False
 
         while True:
-            text = input("\n목표 (x y z [yaw] / grab x y z [yaw] / open / close / home / q): ").strip().lower()
+            text = input("\n목표 (x y z [yaw] / grab x y z [yaw] / open [값] / close [값] / home / q): ").strip().lower()
             if text == "q":
                 break
             if text == "home":
                 print("시작 자세로 이동 중...")
                 arm.move_together(start)
                 continue
-            if text in ("open", "close"):
-                set_gripper(arm, GRIPPER_OPEN if text == "open" else GRIPPER_CLOSE)
-                if text == "open":
+            word = text.split()[0] if text else ""
+            if word in ("open", "close"):  # open / close / open 50 / close 0
+                parts = text.split()
+                try:
+                    value = float(parts[1]) if len(parts) > 1 else (GRIPPER_OPEN if word == "open" else GRIPPER_CLOSE)
+                except ValueError:
+                    print("  ✗ 예: open, open 50, close, close 0")
+                    continue
+                if not 0 <= value <= 100:
+                    print("  ✗ 그리퍼 값은 0~100")
+                    continue
+                set_gripper(arm, value)
+                if word == "open":
                     holding = False
                 continue
             grab = text.startswith("grab")
