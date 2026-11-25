@@ -83,6 +83,7 @@ def main():
                         help="world(기본, 규정): x 오른쪽, y 기둥 쪽 / robot: 옛 팀 템플릿용 X 정면, Y 왼쪽")
     parser.add_argument("--base-z", type=float, default=0.0,
                         help="좌표 z=0 기준에서 로봇 베이스 바닥의 높이. 책상 위 연습 0, 대회장(판 위가 0) -17.5")
+    parser.add_argument("--no-correct", action="store_true", help="도착 후 처짐 보정 끄기 (보정 전후 비교용)")
     parser.add_argument("--min-z", type=float, default=MIN_TCP_Z,
                         help=f"집게 끝 최소 높이 [mm] (기본 {MIN_TCP_Z:.0f}). 오차를 확인한 뒤에만 낮추세요")
     args = parser.parse_args()
@@ -175,9 +176,13 @@ def main():
             if input("  Enter=이동, 다른 키=취소: ").strip():
                 continue
 
-            arm.move_together({n: arm.deg_to_raw(n, q[n]) for n in names})
+            targets = {n: arm.deg_to_raw(n, q[n]) for n in names}
+            arm.move_together(targets, correct=not args.no_correct)
             now = {n: to_deg(arm.present(n), cal[n]) for n in names}
             reached = ik.fk(now)["tcp"]
+            errs = arm.joint_errors_deg(targets)
+            print(f"  관절 오차 (목표−실제, 보정 {'끔' if args.no_correct else '켬'}): "
+                  + ", ".join(f"{n.split('_')[0][:5]}{n.split('_')[1][:4]} {e:+.2f}°" for n, e in errs.items()))
             print("  도착. 실제 각도로 계산한 집게 끝 위치 (대회 좌표):")
             print(f"    x={reached[0]:.1f}, y={reached[1]:.1f}, z={reached[2]:.1f}  "
                   f"(목표와 차이 {((reached[0]-x)**2 + (reached[1]-y)**2 + (reached[2]-z)**2) ** 0.5:.1f}mm)")

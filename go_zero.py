@@ -38,6 +38,11 @@ CAL_FILE = Path(__file__).resolve().parent / "calibration" / "roboton_follower.j
 
 ADDR_STATUS = 65
 RETRIES = 3  # 통신 패킷이 가끔 깨질 때 다시 시도하는 횟수
+# 도착 후 처짐 보정 (실측 2026-11-25: 보정 전 목표 대비 1.4~4.2mm, 항상 아래·안쪽으로 처짐, 멀리 뻗을수록 큼)
+CORRECT_TOL_DEG = 0.3    # 이 안에 들어오면 보정 끝
+CORRECT_MAX_DEG = 6.0    # 관절마다 이 이상은 더 밀지 않음 (걸렸을 때 무리하지 않게)
+CORRECT_ITERS = 6
+CORRECT_WAIT_S = 0.12
 FOLLOW_LIMIT_DEG = 8.0  # 목표보다 이만큼 뒤처지면 어딘가 걸린 것으로 보고 멈춤
 
 
@@ -165,7 +170,7 @@ class Arm:
         cal = self.cal[name]
         return (cal["range_min"] + cal["range_max"]) / 2 + deg * MAX_RES / 360
 
-    def move_together(self, targets_raw: dict, check=None, settle: float = 0.5):
+    def move_together(self, targets_raw: dict, check=None, settle: float = 0.5, correct: bool = True):
         """
         여러 관절을 동시에 출발·동시에 도착하도록 천천히 이동 (가장 많이 움직이는 관절이 speed°/s).
         check: 매 스텝 호출되는 함수 — 예외를 던지면 그 자리에서 멈춘다 (q 키, 시간 초과 등).
@@ -190,7 +195,37 @@ class Arm:
                     lag = abs(g - self.present(n))
                     if lag > limit_raw:
                         raise StuckError(f"{n}이(가) 목표보다 {lag * 360 / MAX_RES:.1f}° 뒤처짐 — 어딘가 걸렸거나 힘이 부족합니다")
-        time.sleep(settle)  # 도착 대기
+        if settle > 0 and correct:
+            time.sleep(min(settle, 0.2))
+            self.correct_sag(targets_raw, check)
+        else:
+            time.sleep(settle)  # 도착 대기
+
+    def correct_sag(self, targets_raw: dict, check=None):
+        """
+        도착 후 보정: 팔 무게 때문에 목표보다 덜 간(처진) 만큼 목표를 더 밀어 준다.
+        모터는 '목표와의 차이에 비례하는 힘'으로 버티므로, 무게가 걸리면 조금 모자란 곳에서 멈춘다 → 그 차이를 더해 줌.
+        관절마다 최대 CORRECT_MAX_DEG까지만 더 밀고, CORRECT_TOL_DEG 안에 들어오면 끝.
+        """
+        names = [n for n in targets_raw if n != "gripper"]
+        tol = CORRECT_TOL_DEG * MAX_RES / 360
+        cap = CORRECT_MAX_DEG * MAX_RES / 360
+        extra = {n: 0.0 for n in names}
+        for _ in range(CORRECT_ITERS):
+            if check:
+                check()
+            err = {n: targets_raw[n] - self.present(n) for n in names}
+            if all(abs(e) <= tol for e in err.values()):
+                return
+            for n, e in err.items():
+                if abs(e) > tol:
+                    extra[n] = max(-cap, min(cap, extra[n] + e))
+                    self.goal(n, targets_raw[n] + extra[n])
+            time.sleep(CORRECT_WAIT_S)
+
+    def joint_errors_deg(self, targets_raw: dict) -> dict:
+        """목표 대비 현재 각도 차이 (도). + = 목표에 못 미침."""
+        return {n: (targets_raw[n] - self.present(n)) * 360 / MAX_RES for n in targets_raw if n != "gripper"}
 
     def print_angles(self):
         for name, _ in MOTORS:
