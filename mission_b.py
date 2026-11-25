@@ -17,6 +17,8 @@
     python mission_b.py --dry-run           # 로봇 없이 순서·IK·예상 시간만 확인
     python mission_b.py                     # 실제 실행: Space=시작, q=정지 (3분 지나면 자동 정지)
     python mission_b.py --base-z 0          # 판 없이 책상에서 연습할 때 (기본은 대회장 -17.5)
+    python mission_b.py --base-z 0 --vision # blocks.json 대신 카메라로 직접 블록 인식 (vision.py + H)
+    python mission_b.py --dry-run --vision  # 로봇 없이: 카메라 인식 결과와 계획만 확인
 
 ⚠️ 그리퍼 값(GRIPPER_OPEN/CLOSE)과 높이 값은 실제 테스트로 조정해야 한다.
 """
@@ -71,6 +73,11 @@ def load_blocks(path: Path) -> list[dict]:
             if attempt == 9:
                 raise
             time.sleep(0.05)
+    return normalize_blocks(data)
+
+
+def normalize_blocks(data: list[dict]) -> list[dict]:
+    """파일이든 카메라든 같은 형식으로: color, x, y, yaw + 회전축에서 거리 r, 각도 angle."""
     blocks = []
     for b in data:
         x, y = float(b["x"]), float(b["y"])
@@ -231,12 +238,39 @@ def main():
     parser.add_argument("--speed", type=float, default=20.0, help="관절 최대 속도 (도/초, 기본 20)")
     parser.add_argument("--base-z", type=float, default=-17.5, help="대회 z=0(판 윗면) 기준 베이스 바닥 높이")
     parser.add_argument("--port")
+    parser.add_argument("--vision", action="store_true", help="blocks.json 대신 카메라에서 직접 블록 인식 (vision.py)")
+    parser.add_argument("--camera", type=int, default=1, help="--vision 일 때 카메라 번호")
+    parser.add_argument("--homography", type=Path, help="--vision 일 때 H 파일 (기본: vision.H_FILE)")
     args = parser.parse_args()
     if not 0 < args.speed <= 60:
         sys.exit("--speed 는 0보다 크고 60 이하로 지정하세요.")
 
     ik.BASE_BOTTOM_Z = args.base_z
     limits = ik.Limits.from_calibration()
+
+    cam = None
+    if args.vision:
+        import vision
+        from camera_capture import Camera
+        H, (W, Hh) = vision.load_h(args.homography or vision.H_FILE)
+        cam = Camera(args.camera, W, Hh)
+
+    def get_blocks() -> list[dict]:
+        if cam is None:
+            return load_blocks(args.blocks) if args.blocks.exists() else []
+        time.sleep(0.4)  # 팔이 멈추고 흔들림이 가라앉은 뒤의 사진을 쓰기
+        frame = None
+        for _ in range(50):
+            frame = cam.get_frame()
+            if frame is not None:
+                break
+            time.sleep(0.05)
+        if frame is None:
+            raise RuntimeError("카메라 사진을 받지 못했습니다")
+        found = vision.detect_blocks(frame, H)
+        print("  카메라 인식:", [(d["color"], d["x"], d["y"], d["yaw"]) for d in found] or "없음")
+        return normalize_blocks(found)
+
     arm = None
     if not args.dry_run:
         from go_zero import CAL_FILE, Arm
@@ -271,7 +305,7 @@ def main():
 
         while True:
             check()
-            blocks = load_blocks(args.blocks) if args.blocks.exists() else []
+            blocks = get_blocks()
             b = choose_next(blocks, skipped)
             if b is None:
                 print("옮길 블록이 없습니다 → 종료 (q 대신 자동 정지)")
@@ -297,6 +331,8 @@ def main():
             arm.hold_here()
             print("현재 자세에서 멈춤 (토크 유지). ⚠️ 끄려면 팔을 받치고: python go_zero.py --release")
             arm.close()
+        if cam is not None:
+            cam.release()
 
     ok = [c for c, r in log if r == "성공"]
     score = 225 + sum({"R": 10, "G": 15, "B": 20}[c] for c in ok)
