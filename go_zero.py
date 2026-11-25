@@ -42,7 +42,8 @@ RETRIES = 3  # 통신 패킷이 가끔 깨질 때 다시 시도하는 횟수
 CORRECT_TOL_DEG = 0.3    # 이 안에 들어오면 보정 끝
 CORRECT_MAX_DEG = 6.0    # 관절마다 이 이상은 더 밀지 않음 (걸렸을 때 무리하지 않게)
 CORRECT_ITERS = 6
-CORRECT_WAIT_S = 0.12
+CORRECT_WAIT_S = 0.06    # 멈춤 확인 간격
+CORRECT_GAIN = 0.8       # 오차의 80%만 더해 조금씩 다가감 (지나침 방지)
 FOLLOW_LIMIT_DEG = 8.0  # 목표보다 이만큼 뒤처지면 어딘가 걸린 것으로 보고 멈춤
 
 
@@ -214,14 +215,26 @@ class Arm:
         for _ in range(CORRECT_ITERS):
             if check:
                 check()
-            err = {n: targets_raw[n] - self.present(n) for n in names}
+            now = self.wait_still(names)  # 아직 움직이는 중에 재면 너무 많이 밀어서 지나침 → 멈춘 뒤에 잰다
+            err = {n: targets_raw[n] - now[n] for n in names}
             if all(abs(e) <= tol for e in err.values()):
                 return
             for n, e in err.items():
                 if abs(e) > tol:
-                    extra[n] = max(-cap, min(cap, extra[n] + e))
+                    extra[n] = max(-cap, min(cap, extra[n] + CORRECT_GAIN * e))
                     self.goal(n, targets_raw[n] + extra[n])
+        self.wait_still(names)
+
+    def wait_still(self, names, timeout: float = 0.8) -> dict:
+        """관절들이 멈출 때까지(연속 두 번 읽은 값 차이 ≤ 1 tick) 기다린 뒤 현재 값을 돌려준다."""
+        t_end = time.monotonic() + timeout
+        prev = {n: self.present(n) for n in names}
+        while True:
             time.sleep(CORRECT_WAIT_S)
+            now = {n: self.present(n) for n in names}
+            if all(abs(now[n] - prev[n]) <= 1 for n in names) or time.monotonic() > t_end:
+                return now
+            prev = now
 
     def joint_errors_deg(self, targets_raw: dict) -> dict:
         """목표 대비 현재 각도 차이 (도). + = 목표에 못 미침."""

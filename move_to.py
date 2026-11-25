@@ -158,11 +158,12 @@ def main():
                     continue
                 targets = {n: arm.deg_to_raw(n, q_above[n]) for n in names}
                 targets["gripper"] = arm.gripper_to_raw(GRIPPER_OPEN)  # 이동하면서 동시에 열기
-                arm.move_together(targets)
+                arm.move_together(targets, correct=not args.no_correct)
                 steps = max(1, round(GRAB_APPROACH / 10))
                 for i in range(1, steps + 1):  # 10mm 간격으로 IK → 비스듬히 내려가지 않음
                     qi = solve(x, y, above_z - GRAB_APPROACH * i / steps, yaw, limits)
-                    arm.move_together({n: arm.deg_to_raw(n, qi[n]) for n in names}, settle=0.0 if i < steps else 0.3)
+                    arm.move_together({n: arm.deg_to_raw(n, qi[n]) for n in names}, settle=0.0 if i < steps else 0.3,
+                                       correct=not args.no_correct)
                 set_gripper(arm, GRIPPER_CLOSE)  # 도착하자마자 닫기
                 holding = True
                 print("  (블록을 든 상태: 이제 입력하는 좌표는 블록 중심 기준. open 하면 해제)")
