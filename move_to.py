@@ -13,7 +13,15 @@
     0 170 40        ← 기둥 쪽 170mm, 높이 40
     -50 120 40      ← 기둥 쪽 120, 왼쪽 50 (미션 B 블록 구역은 x < 0)
     -50 120 40 30   ← 블록 회전각 30°까지
+    open / close    ← 그리퍼 열기(35) / 닫기(8)
     home            ← 시작 자세로 돌아가기
+
+블록 잡기 테스트:
+    python move_to.py --base-z 0 --min-z 3
+    grab -50 120 5  ← 블록 위 45mm로 가며 그리퍼 열기 → z=5까지 수직 하강 → 닫기 → 잡았는지 표시
+    -50 120 60      ← (블록을 든 채) 수직으로 들어 올리기
+    0 170 60        ← 다른 곳으로 이동
+    open            ← 놓기
     q               ← 시작 자세로 돌아간 뒤 토크 끄고 종료
 Ctrl+C = 그 자리에서 정지
 """
@@ -27,8 +35,10 @@ from pathlib import Path
 
 import ik
 from go_zero import CAL_FILE, Arm, StuckError, to_deg
+from mission_b import GRASP_MISS_BELOW, GRIPPER_CLOSE, GRIPPER_OPEN
 from read_calibration import MOTORS, find_port
 
+GRAB_APPROACH = 40.0  # --grab: 목표보다 이만큼 위에서부터 수직으로 내려감
 MIN_TCP_Z = 40.0     # 이 테스트에서는 집게 끝을 이보다 낮게 보내지 않음
 MIN_JOINT_Z = 25.0   # 집게 끝을 뺀 관절 중심의 최소 높이 (부품 두께 여유)
 
@@ -42,6 +52,16 @@ def parse_target(text: str, frame: str):
     if frame == "robot":  # X 정면, Y 왼쪽 → 대회 좌표 (x 오른쪽, y 정면)
         a, b = -b, a
     return a, b, z, yaw
+
+
+def set_gripper(arm, value: float):
+    """그리퍼를 0~100 값으로 움직이고 결과를 알려 준다. 닫았을 때는 블록을 잡았는지도 판단."""
+    arm.move_together({"gripper": arm.gripper_to_raw(value)}, settle=0.4)
+    now = arm.gripper_value()
+    msg = f"  그리퍼 {value:.0f} 명령 → 현재 {now:.1f}"
+    if value <= GRIPPER_CLOSE:
+        msg += "  ✅ 블록 잡음" if now > GRASP_MISS_BELOW else "  ❌ 빈 손 (놓침)"
+    print(msg)
 
 
 def check_heights(q: dict):
@@ -89,19 +109,44 @@ def main():
         print("고정 완료.")
 
         while True:
-            text = input("\n목표 (x y z [yaw] / home / q): ").strip().lower()
+            text = input("\n목표 (x y z [yaw] / grab x y z [yaw] / open / close / home / q): ").strip().lower()
             if text == "q":
                 break
             if text == "home":
                 print("시작 자세로 이동 중...")
                 arm.move_together(start)
                 continue
+            if text in ("open", "close"):
+                set_gripper(arm, GRIPPER_OPEN if text == "open" else GRIPPER_CLOSE)
+                continue
+            grab = text.startswith("grab")
+            if grab:
+                text = text[4:]
             try:
                 x, y, z, yaw = parse_target(text, args.frame)
                 q = ik.ik_topdown(x, y, z, yaw, limits)
                 pts = check_heights(q)
+                if grab:  # 블록 위에서 수직으로 내려가기 위한 경유점
+                    above_z = z + GRAB_APPROACH
+                    q_above = ik.ik_topdown(x, y, above_z, yaw, limits)
+                    check_heights(q_above)
             except (ValueError, ik.Unreachable) as e:
                 print(f"  ✗ {e}")
+                continue
+
+            if grab:
+                print(f"  잡기: ({x:.1f}, {y:.1f}) 위 {above_z:.0f}mm로 이동하며 그리퍼 {GRIPPER_OPEN:.0f}까지 열기 "
+                      f"→ z={z:.0f}까지 수직 하강 → 그리퍼 닫기({GRIPPER_CLOSE:.0f})")
+                if input("  Enter=실행, 다른 키=취소: ").strip():
+                    continue
+                targets = {n: arm.deg_to_raw(n, q_above[n]) for n in names}
+                targets["gripper"] = arm.gripper_to_raw(GRIPPER_OPEN)  # 이동하면서 동시에 열기
+                arm.move_together(targets)
+                steps = max(1, round(GRAB_APPROACH / 10))
+                for i in range(1, steps + 1):  # 10mm 간격으로 IK → 비스듬히 내려가지 않음
+                    qi = ik.ik_topdown(x, y, above_z - GRAB_APPROACH * i / steps, yaw, limits)
+                    arm.move_together({n: arm.deg_to_raw(n, qi[n]) for n in names}, settle=0.0 if i < steps else 0.3)
+                set_gripper(arm, GRIPPER_CLOSE)  # 도착하자마자 닫기
                 continue
 
             print(f"  대회 좌표 목표: x={x:.1f}, y={y:.1f}, z={z:.1f}, yaw={yaw:.1f}")
