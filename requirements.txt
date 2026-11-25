@@ -1,2 +1,4 @@
 opencv-python
 flask
+feetech-servo-sdk
+pyserial
