@@ -217,8 +217,9 @@ def main():
                 pid, px, py, pcheck = PRESETS[next_preset]
                 hint = f"Enter = 추천 {pid} ({px}, {py}){' [확인용]' if pcheck else ''}"
             else:
-                hint = "추천 자리 끝"
-            text = input(f"\n[{len(pairs)}개 저장됨] 다음 자리: {hint} / 'x y' 직접 입력 / q = 끝: ").strip().lower()
+                hint = "추천 자리 끝" if PRESETS else ""
+            prompt = f"{hint} / 'x y' 직접 입력" if hint else "좌표 'x y' 입력 (예: -50 120)"
+            text = input(f"\n[{len(pairs)}개 저장됨] 다음 자리: {prompt} / q = 끝: ").strip().lower()
             if text == "q":
                 break
             if text == "":
