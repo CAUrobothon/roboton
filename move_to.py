@@ -16,6 +16,8 @@
     open / close    ← 그리퍼 열기(35) / 닫기(8)
     open 50         ← 그리퍼를 원하는 값(0~100)으로. close 0 = 끝까지 닫기
     home            ← 시작 자세로 돌아가기
+    side 0 235 100  ← 집게를 회전축에서 바깥쪽으로 수평으로 뻗은 자세 (집게 끝 = 좌표). 빈 손 시험용.
+                       가는 길 전체를 미리 검사해서 너무 낮아지면 거부
 
 블록 잡기 테스트:
     python move_to.py --base-z 0 --min-z 3
@@ -127,7 +129,7 @@ def main():
         holding = False
 
         while True:
-            text = input("\n목표 (x y z [yaw] / grab x y z [yaw] / open [값] / close [값] / home / q): ").strip().lower()
+            text = input("\n목표 (x y z [yaw] / grab x y z [yaw] / side x y z / open [값] / close [값] / home / q): ").strip().lower()
             if text == "q":
                 break
             if text == "home":
@@ -135,6 +137,42 @@ def main():
                 arm.move_together(start)
                 continue
             word = text.split()[0] if text else ""
+            if word == "side":  # side x y z: 집게를 회전축에서 바깥쪽 수평으로 (빈 손 시험용)
+                try:
+                    x, y, z, _ = parse_target(text[4:], args.frame)
+                    roll = ik.side_roll(x, y, z)
+                    q = ik.ik_side(x, y, z, roll, limits)
+                    pts = check_heights(q)
+                    now_deg = {n: to_deg(arm.present(n), cal[n]) for n in names}
+                    # 지금 자세 → 목표까지 가는 길 전체 검사 (수직 → 수평은 집게를 크게 휘두름)
+                    path_tip, path_joint = 1e9, 1e9
+                    for s in range(41):
+                        qi = {n: now_deg[n] + (q[n] - now_deg[n]) * s / 40 for n in names}
+                        pp = ik.joint_points(qi)
+                        path_tip = min(path_tip, pp["tcp"][2])
+                        path_joint = min(path_joint, min(p[2] for n, p in pp.items() if n not in ("tcp", "shoulder_pan")))
+                    if path_tip < MIN_TCP_Z - 0.5 or path_joint < MIN_JOINT_Z:
+                        raise ik.Unreachable(f"가는 길에 너무 낮아짐 (집게 끝 최저 {path_tip:.0f}mm, 관절 최저 {path_joint:.0f}mm)")
+                except (ValueError, ik.Unreachable) as e:
+                    print(f"  ✗ {e}")
+                    continue
+                f = ik.fk(q)
+                print(f"  수평 자세: 집게 끝 ({x:.1f}, {y:.1f}, {z:.1f}), 집게 방향 "
+                      f"({f['pointing'][0]:+.2f}, {f['pointing'][1]:+.2f}, {f['pointing'][2]:+.2f}), 닫히는 축 "
+                      f"({f['open_dir'][0]:+.2f}, {f['open_dir'][1]:+.2f}, {f['open_dir'][2]:+.2f})")
+                for n in names:
+                    print(f"    {n:<14} {now_deg[n]:+8.2f}° → {q[n]:+8.2f}°")
+                print(f"  가는 길: 집게 끝 최저 {path_tip:.0f}mm, 관절 최저 {path_joint:.0f}mm")
+                if input("  Enter=이동, 다른 키=취소: ").strip():
+                    continue
+                targets = {n: arm.deg_to_raw(n, q[n]) for n in names}
+                arm.move_together(targets, correct=not args.no_correct)
+                now = {n: to_deg(arm.present(n), cal[n]) for n in names}
+                g = ik.fk(now)
+                print(f"  도착. 실제 각도로 계산한 집게 끝 ({g['tcp'][0]:.1f}, {g['tcp'][1]:.1f}, {g['tcp'][2]:.1f}), "
+                      f"집게 방향 ({g['pointing'][0]:+.2f}, {g['pointing'][1]:+.2f}, {g['pointing'][2]:+.2f})")
+                print("  → 옆에서 보고 집게가 수평으로 바깥을 향하는지, 주변에 닿는 게 없는지 확인하세요.")
+                continue
             if word in ("open", "close"):  # open / close / open 50 / close 0
                 parts = text.split()
                 try:
