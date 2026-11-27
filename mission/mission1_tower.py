@@ -33,6 +33,7 @@ import mission  # noqa: E402,F401
 import ik  # noqa: E402
 import mission_b as mb  # noqa: E402  (검증된 동작 Mover, 그리퍼 값, 키 입력)
 from mission.make_pairs import PHOTO_DEG, make_detector  # noqa: E402  (사진 자세, 비전 검출기 연결)
+from mission.moves import Moves  # noqa: E402  (사진 자세 · 블록 위로 · 집기)
 from vision_interface import Color, localize  # noqa: E402
 from vision_interface.rules import CUBE_SIZE_MM, MISSION_A_ZONE1  # noqa: E402
 
@@ -73,50 +74,8 @@ def read_load(arm, name: str) -> float:
     return (-1 if v & 0x400 else 1) * (v & 0x3FF) / 10.0
 
 
-class Tower:
-    def __init__(self, m: mb.Mover, arm, cal, limits, check):
-        self.m, self.arm, self.cal, self.limits, self.check = m, arm, cal, limits, check
-
-    # ── 자세 이동 ────────────────────────────────────────────────────────────────
-    def _sync_q(self):
-        from go_zero import to_deg
-        self.m.q = {n: to_deg(self.arm.present(n), self.cal[n]) for n in ik.JOINTS}
-
-    def go_photo(self):
-        """지금 높이 그대로 1번만 돌린 뒤 → 팔 접기 (집게가 낮을 때 블록·탑을 스치지 않게)."""
-        if self.arm is None:
-            self.m._send(dict(PHOTO_DEG))
-            return
-        raw = {n: self.arm.deg_to_raw(n, PHOTO_DEG[n]) for n in ik.JOINTS}
-        self.arm.move_together({"shoulder_pan": raw["shoulder_pan"]}, self.check, settle=0.0, correct=False)
-        self.arm.move_together({**raw, "gripper": self.arm.gripper_to_raw(mb.GRIPPER_OPEN)}, self.check)
-        self._sync_q()
-
-    def go_above(self, x, y, z, yaw):
-        """사진 자세에서: 1번은 그대로 둔 채 팔을 편 뒤 → 1번을 돌려 (x, y) 위로. 그리퍼는 벌림."""
-        if self.arm is not None:
-            q = ik.ik_grasp(x, y, z, yaw, self.limits)
-            unfold = {n: self.arm.deg_to_raw(n, q[n]) for n in ik.JOINTS if n != "shoulder_pan"}
-            self.arm.move_together({**unfold, "gripper": self.arm.gripper_to_raw(mb.GRIPPER_OPEN)}, self.check,
-                                   settle=0.0, correct=False)
-        self.m.pose(x, y, z, yaw, gripper=mb.GRIPPER_OPEN)
-
-    # ── 집기 ──────────────────────────────────────────────────────────────────
-    def pick(self, x, y, yaw) -> bool:
-        m = self.m
-        tz = m.travel_z(x, y, yaw)
-        m.check_reachable(x, y, yaw, (tz, mb.GRASP_Z))
-        if tz < mb.GRASP_Z + 10:
-            raise ik.Unreachable(f"({x:.0f}, {y:.0f}) 위로 내려갈 여유 높이가 없음")
-        self.go_above(x, y, tz, yaw)
-        m.vertical(x, y, tz, mb.GRASP_Z, yaw)
-        m.gripper(mb.GRIPPER_CLOSE)
-        if not m.holding():
-            m.gripper(mb.GRIPPER_OPEN)
-            m.vertical(x, y, mb.GRASP_Z, tz, yaw)
-            return False
-        m.vertical(x, y, mb.GRASP_Z, tz, yaw)
-        return m.holding()
+class Tower(Moves):
+    """사진 자세 · 블록 위로 가기 · 집기는 Moves(mission/moves.py), 여기는 탑에 놓기."""
 
     # ── 탑에 놓기 ─────────────────────────────────────────────────────────────
     def level_heights(self, level: int):
