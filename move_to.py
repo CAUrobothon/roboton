@@ -73,8 +73,9 @@ def set_gripper(arm, value: float):
 
 def check_heights(q: dict):
     pts = ik.joint_points(q)
-    if pts["tcp"][2] < MIN_TCP_Z - 0.5:  # IK 계산 오차(0.01mm 수준)로 40.0이 39.99가 돼도 통과하게
-        raise ik.Unreachable(f"집게 끝 높이 {pts['tcp'][2]:.1f}mm < {MIN_TCP_Z}mm (공중 테스트 제한)")
+    tip_z = ik.tcp_est(q)[2]   # 처짐을 뺀 실제 추정 높이
+    if tip_z < MIN_TCP_Z - 0.5:  # IK 계산 오차(0.01mm 수준)로 40.0이 39.99가 돼도 통과하게
+        raise ik.Unreachable(f"집게 끝 높이 {tip_z:.1f}mm < {MIN_TCP_Z}mm (공중 테스트 제한)")
     low = {n: p[2] for n, p in pts.items() if n not in ("tcp", "shoulder_pan") and p[2] < MIN_JOINT_Z}
     if low:
         raise ik.Unreachable("관절이 너무 낮음: " + ", ".join(f"{n} z={z:.1f}" for n, z in low.items()))
@@ -89,6 +90,17 @@ SIDE_RELEASE_GAP = 2.0     # 블록 바닥이 아래층 윗면 + 이만큼일 �
 SIDE_RETREAT_MM = 6.0      # 놓은 뒤 그리퍼가 열리는 반대쪽(옆)으로
 SIDE_RETREAT_UP = 30.0     # 그다음 위로 (집게 끝이 방금 놓은 블록 윗면보다 약 10mm 위가 되게 → 옆으로 돌아 나갈 때 안 침)
 BLOCK_HALF_DIAG = 17.7     # 블록이 비스듬할 때 중심에서 가장 먼 모서리까지 (안전하게 계산)
+# 수평 자세 높이 보정: 4번 -10° / 5번 -6° 보정을 넣은 상태에서 집게 끝이 명령보다 높게 감
+#   실측(집, 2026-11-28, side 0 250 z): z 70 → 77, 100 → 112, 130 → 145 (+7, +12, +15mm)
+#   → 높아지는 양 = SIDE_DZ_K × (베이스 바닥 위 높이) + SIDE_DZ_C  (직선 맞춤). 그만큼 낮춰서 명령
+#   집(베이스 바닥 = z 0)에서 잰 값이라 '베이스 바닥 위 높이'로 계산 (대회장은 같은 z라도 팔이 17.5mm 더 높이 뻗음)
+SIDE_DZ_K = 0.1333
+SIDE_DZ_C = -2.0
+
+
+def side_dz(z: float) -> float:
+    """수평 자세에서 집게 끝(= 든 블록 중심) 높이 z로 명령하면 실제로 더 높아지는 양 [mm]."""
+    return SIDE_DZ_K * (z - ik.BASE_BOTTOM_Z) + SIDE_DZ_C
 
 
 def plan_side_place(tx, ty, level, limits, side_pitch, side_roll, now_deg):
@@ -103,8 +115,9 @@ def plan_side_place(tx, ty, level, limits, side_pitch, side_roll, now_deg):
     roll = ik.side_roll(tx, ty, release_c)
 
     def side_q(cx, cy, cz):
-        qm = ik.ik_side_grasp(cx, cy, cz, roll, limits)
-        qs = {**qm, "wrist_flex": qm["wrist_flex"] - side_pitch, "wrist_roll": qm["wrist_roll"] + side_roll}
+        qm = ik.ik_side_grasp(cx, cy, cz, roll, limits)                  # 실제로 팔이 가는 모양 (검사용)
+        qc = ik.ik_side_grasp(cx, cy, cz - side_dz(cz), roll, limits)    # 높아지는 만큼 낮춰서 명령
+        qs = {**qc, "wrist_flex": qc["wrist_flex"] - side_pitch, "wrist_roll": qc["wrist_roll"] + side_roll}
         limits.check(qs)
         return qs, qm
 
@@ -125,7 +138,8 @@ def plan_side_place(tx, ty, level, limits, side_pitch, side_roll, now_deg):
             t = k / n_tilt
             cx, cy, cz = (c0[i] + (c1[i] - c0[i]) * t for i in range(3))
             qm = ik.ik_side_grasp(cx, cy, cz, r0 + (roll - r0) * t, limits, alpha_deg=90.0 * (1 - t))
-            qs = {**qm, "wrist_flex": qm["wrist_flex"] - side_pitch * t, "wrist_roll": qm["wrist_roll"] + side_roll * t}
+            qc = ik.ik_side_grasp(cx, cy, cz - side_dz(cz) * t, r0 + (roll - r0) * t, limits, alpha_deg=90.0 * (1 - t))
+            qs = {**qc, "wrist_flex": qc["wrist_flex"] - side_pitch * t, "wrist_roll": qc["wrist_roll"] + side_roll * t}
             limits.check(qs)
             steps.append((f"1 눕히기 {90 * (1 - t):.0f}°", qs, qm, False))
         n = int(SIDE_TILT_DEG // 5)
@@ -142,7 +156,8 @@ def plan_side_place(tx, ty, level, limits, side_pitch, side_roll, now_deg):
         rx, ry, rz = f["tcp"][0] - SIDE_RETREAT_MM * od[0], f["tcp"][1] - SIDE_RETREAT_MM * od[1], f["tcp"][2]
         for name, z in (("5 옆으로 빼기", rz), ("5 위로", rz + SIDE_RETREAT_UP)):
             qm = ik.ik_side(rx, ry, z, roll, limits)
-            qs = {**qm, "wrist_flex": qm["wrist_flex"] - side_pitch, "wrist_roll": qm["wrist_roll"] + side_roll}
+            qc = ik.ik_side(rx, ry, z - side_dz(z), roll, limits)
+            qs = {**qc, "wrist_flex": qc["wrist_flex"] - side_pitch, "wrist_roll": qc["wrist_roll"] + side_roll}
             limits.check(qs)
             steps.append((name, qs, qm, True))
         back_c = release_c + SIDE_RETREAT_UP
@@ -301,7 +316,7 @@ def main():
                 try:
                     x, y, z, _ = parse_target(text[4:], args.frame)
                     roll = ik.side_roll(x, y, z)
-                    q = ik.ik_side(x, y, z, roll, limits)
+                    q = ik.ik_side(x, y, z - side_dz(z), roll, limits)   # 높아지는 만큼 낮춰서 명령
                     # 실측 보정 (수평 자세에서만): 집게 끝이 처진 만큼 4번을 빼서 위로, 비틀린 만큼 5번을 돌림
                     q["wrist_flex"] -= args.side_pitch
                     q["wrist_roll"] += args.side_roll
@@ -321,7 +336,7 @@ def main():
                     print(f"  ✗ {e}")
                     continue
                 f = ik.fk(q)
-                print(f"  보정: 4번 -{args.side_pitch:.1f}° (집게 끝 위로), 5번 {args.side_roll:+.1f}° (비틀림) "
+                print(f"  보정: 높이 {-side_dz(z):+.1f}mm, 4번 -{args.side_pitch:.1f}° (집게 끝 위로), 5번 {args.side_roll:+.1f}° (비틀림) "
                       "→ 아래 '집게 방향'은 보정이 들어간 계산값이라 수평이 아니게 보이는 게 정상")
                 print(f"  수평 자세: 집게 끝 ({x:.1f}, {y:.1f}, {z:.1f}), 집게 방향 "
                       f"({f['pointing'][0]:+.2f}, {f['pointing'][1]:+.2f}, {f['pointing'][2]:+.2f}), 닫히는 축 "
@@ -399,7 +414,7 @@ def main():
             targets = {n: arm.deg_to_raw(n, q[n]) for n in names}
             arm.move_together(targets, correct=not args.no_correct)
             now = {n: to_deg(arm.present(n), cal[n]) for n in names}
-            reached = ik.fk(now)["tcp"]
+            reached = ik.tcp_est(now)   # 처짐을 뺀 실제 추정 위치
             errs = arm.joint_errors_deg(targets)
             print(f"  관절 오차 (목표−실제, 보정 {'끔' if args.no_correct else '켬'}): "
                   + ", ".join(f"{n.split('_')[0][:5]}{n.split('_')[1][:4]} {e:+.2f}°" for n, e in errs.items()))

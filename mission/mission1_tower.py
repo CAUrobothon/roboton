@@ -80,39 +80,60 @@ def parse_order(text: str) -> list[Color]:
 class Tower(Moves):
     """사진 자세 · 블록 위로 가기 · 집기는 Moves(mission/moves.py), 여기는 탑에 놓기."""
     tx, ty = TOWER_X, TOWER_Y   # 탑 위치 (--home 이면 HOME_TOWER_XY 로 바꿈)
+    # 탑에 놓을 때 쓸 손목(5번) 후보: 90° × 값. 앞에 있을수록 우선 (높이가 같으면).
+    # 손목을 +90° 더 돌리면 집게 끝이 블록 중심보다 15mm 안쪽(로봇 쪽)에 와서 팔을 덜 뻗음 → 더 높이 올라감
+    # (처짐 보정 후 (0,240): 0 → 최대 29mm, +90° → 36.5mm. 2층에 33mm 필요). 정육면체라 90° 돌려 놓아도 같음.
+    # 지금은 --home 에서만 (0, 1, -1). 대회장은 시험 후에.
+    place_rolls = (0,)
 
     # ── 탑에 놓기 ─────────────────────────────────────────────────────────────
     def level_heights(self, level: int):
-        """(탑 위 이동 높이, 계산상 닿는 집게 끝 높이). 수직 자세로 안 되면 Unreachable."""
+        """(탑 위 이동 높이, 계산상 닿는 집게 끝 높이, 손목 값 k). 수직 자세로 안 되면 Unreachable.
+        손목 후보(place_rolls) 중 가장 높이 올라가는 것을 고른다."""
         surface = CUBE_SIZE_MM * (level - 1)          # 아래 블록 윗면 (1층이면 판)
         touch = surface + mb.GRASP_Z                  # 든 블록 바닥이 surface에 닿는 집게 끝 높이
-        top = self.m.travel_z(self.tx, self.ty, TOWER_YAW)
         need = touch + (APPROACH_CLEAR_L2 if level == 2 else APPROACH_CLEAR)
-        if top < need:
-            raise ik.Unreachable(f"{level}층: 수직 자세로는 탑 위 {need:.0f}mm까지 못 올라감 (최대 {top:.0f}mm)")
-        self.m.check_reachable(self.tx, self.ty, TOWER_YAW, (top, touch + RELEASE_GAP))
-        return top, touch
+        best = None   # (이동 높이, k)
+        for k in self.place_rolls:
+            tz = self._travel_z_k(self.tx, self.ty, TOWER_YAW, k)
+            if tz is None:
+                continue
+            try:
+                self._grasp_q(self.tx, self.ty, touch + RELEASE_GAP, TOWER_YAW, k)
+            except ik.Unreachable:
+                continue
+            if best is None or tz > best[0] + 0.25:
+                best = (tz, k)
+        if best is None or best[0] < need:
+            got = f"최대 {best[0]:.0f}mm" if best else "닿지 않음"
+            raise ik.Unreachable(f"{level}층: 수직 자세로는 탑 위 {need:.0f}mm까지 못 올라감 ({got})")
+        return best[0], touch, best[1]
 
     def place(self, level: int) -> str:
         m = self.m
-        top, touch = self.level_heights(level)
+        top, touch, k = self.level_heights(level)
+        if k:
+            print(f"    ({level}층: 손목을 {90 * k:+d}° 더 돌려 놓음 → 탑 위 {top:.0f}mm까지 올라감)")
+        q_top = self._grasp_q(self.tx, self.ty, top, TOWER_YAW, k)
         if self.avoid is not None:   # --home: 탑을 피해서 탑 위로 (블록을 든 채)
-            self.safe_send(ik.ik_grasp(self.tx, self.ty, top, TOWER_YAW, self.limits), holding=True,
-                           yaw=TOWER_YAW, label=f"{level}층 탑 위로")
+            # 탑 근처 여유 = 탑 위로 들어갈 때의 틈과 같게 (든 블록 바닥 ≥ 탑 꼭대기 + 틈 → 집게 끝 ≥ + GRASP_Z + 틈).
+            # 기본(집게 끝 +10 = 블록 바닥 +5)은 2층(틈 3mm)에서 목표 자세부터 걸림
+            gap = APPROACH_CLEAR_L2 if level == 2 else APPROACH_CLEAR
+            self.safe_send(q_top, holding=True, yaw=TOWER_YAW, label=f"{level}층 탑 위로", clear=mb.GRASP_Z + gap)
         else:
-            m.pose(self.tx, self.ty, top, TOWER_YAW, min_path_z=CARRY_MIN_Z, label=f"{level}층 탑 위로")
+            m._send(q_top, min_path_z=CARRY_MIN_Z, label=f"{level}층 탑 위로")
         if not m.holding():
             m.gripper(mb.GRIPPER_OPEN)
             return "옮기다 떨어뜨림"
         release = touch + RELEASE_GAP
         z, how = self.descend_until_contact(self.tx, self.ty, TOWER_YAW, top, release, touch,
                                             z_slow=min(top, touch + SLOW_FROM), use_load=False,
-                                            slow_speed=SLOW_SPEED_DEG)
+                                            slow_speed=SLOW_SPEED_DEG, roll_quarter=k)
         if not how.startswith("닿음"):
             how = f"블록 바닥 {RELEASE_GAP:.0f}mm 위에서 놓음 (집게 끝 {release:.0f}mm)"
         m.gripper(mb.GRIPPER_OPEN)
-        self.retreat_up(top, TOWER_YAW)   # 그리퍼가 열리는 반대 방향으로 6mm → 수직으로 올라감
-        return f"성공 ({how})"
+        self.retreat_up(top, TOWER_YAW, roll_quarter=k)   # 그리퍼가 열리는 반대 방향으로 6mm → 수직으로 올라감
+        return f"성공 ({how}{f', 손목 {90 * k:+d}°' if k else ''})"
 
 
 def skip_reason(c, color: Color, skipped, home_tower=None) -> str | None:
@@ -175,6 +196,7 @@ def main():
         from mission.make_pairs import PHOTO_DEG as HOME_POSE   # --home 기본 자세 = make_pairs 새 기본 자세
         Tower.tx, Tower.ty = HOME_TOWER_XY
         Tower.home_deg = HOME_POSE
+        Tower.place_rolls = (0, 1, -1)   # 탑에 놓을 때 손목 0, ±90° 중 가장 높이 올라가는 것
 
     # 수직 자세로 몇 층까지 되는지 미리 계산
     probe = Tower(mb.Mover(None, limits, args.speed, None), None, None, limits, lambda: None)

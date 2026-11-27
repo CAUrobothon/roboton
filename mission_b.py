@@ -127,7 +127,7 @@ class Mover:
             biggest = max(abs(q[n] - self.q[n]) for n in ik.JOINTS)
             self.est_s += biggest / self.speed + settle
             if min_path_z is not None:  # 관절을 동시에 돌리면 중간 경로가 낮아질 수 있음 → FK로 미리 검사
-                low = min(ik.fk({n: self.q[n] + (q[n] - self.q[n]) * k / 20 for n in ik.JOINTS})["tcp"][2]
+                low = min(ik.tcp_est({n: self.q[n] + (q[n] - self.q[n]) * k / 20 for n in ik.JOINTS})[2]
                           for k in range(1, 20))
                 if low < min_path_z:
                     self.warnings.append(f"{label}: 이동 중 집게 끝이 z={low:.0f}mm까지 내려감 (기준 {min_path_z:.0f})")

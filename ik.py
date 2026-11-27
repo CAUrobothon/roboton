@@ -57,6 +57,11 @@ _TCP = ([-0.0079, -0.000218121, -0.0981274 - TCP_EXTRA_MM / 1000], [0, 3.14159, 
 #   오른쪽 점이 판 x축보다 기둥 쪽(위)에 찍히면 + 값. 베이스를 놓은 방향에 따라 달라지므로 대회장에서 다시 잴 것
 #   집(2026-11-27): 0° → 오른쪽 점이 8mm 낮음, -1.5° → 3mm 높음 → -1.0°
 JOINT_OFFSET_DEG = {"shoulder_pan": -1.0, "wrist_flex": 11.0}
+# 처짐 보정 (수직 자세만): 멀리 뻗을수록 팔이 처져서 집게 끝이 명령보다 낮아짐 → 그만큼 z를 올려서 명령
+#   실측(집, 2026-11-28, z 20 명령): 반경 120 → 0, 160 → -1.5, 200 → -5, 240 → -10mm (240은 z 10·35 모두 -10)
+#   처짐(mm) = SAG_K × (반경 − SAG_R0)²  (반경 ≤ SAG_R0 이면 0).  반경 240 → 10mm
+SAG_R0 = 120.0
+SAG_K = 0.00069
 _JAW = ([0.0202, 0.0188, -0.0234], [1.5708, -5.24284e-08, -1.41553e-15])  # gripper 관절 (움직이는 집게 회전축)
 
 
@@ -201,6 +206,19 @@ def _wrap90(a):
     return (a + 45.0) % 90.0 - 45.0
 
 
+def sag_lift(x: float, y: float) -> float:
+    """수직 자세에서 (x, y)로 뻗을 때 팔이 처지는 양 [mm] = 명령 z에 더할 값."""
+    return SAG_K * max(0.0, math.hypot(x, y) - SAG_R0) ** 2
+
+
+def tcp_est(q: dict) -> np.ndarray:
+    """각도 q일 때 실제 집게 끝 추정 = fk TCP에서 처짐만큼 낮춘 것. 지금 높이를 읽어 다시 ik_topdown에 넣거나
+    경로 높이를 검사할 때는 fk 대신 이것을 쓴다 (fk 그대로 쓰면 처짐 보정이 두 번 들어감)."""
+    t = fk(q)["tcp"].copy()
+    t[2] -= sag_lift(t[0], t[1])
+    return t
+
+
 def ik_topdown(x: float, y: float, z: float, yaw_deg: float = 0.0, limits: Limits | None = None,
                tol_mm: float = 0.01, roll_quarter: int = 0) -> dict:
     """
@@ -211,8 +229,9 @@ def ik_topdown(x: float, y: float, z: float, yaw_deg: float = 0.0, limits: Limit
 
     TCP가 손목 회전축에서 7.9mm 떨어져 있어서 손목을 돌리면 TCP가 조금 움직인다.
     → 평면 해를 구한 뒤 FK로 오차를 재서 목표를 보정하는 것을 반복한다 (보통 2~3회).
+    처짐 보정: 실제로 (x, y, z)에 오도록 모델상으로는 z + sag_lift(x, y) 에 둔다 (fk 결과도 그만큼 높게 나옴).
     """
-    target = np.array([x, y, z], dtype=float)
+    target = np.array([x, y, z + sag_lift(x, y)], dtype=float)
     aim = target.copy()
     for _ in range(10):
         q = _ik_once(*aim, yaw_deg, roll_quarter)
@@ -409,7 +428,7 @@ def _self_test():
                     continue
                 f = fk(q)
                 count += 1
-                worst_pos = max(worst_pos, float(np.linalg.norm(f["tcp"] - [x, y, z])))
+                worst_pos = max(worst_pos, float(np.linalg.norm(f["tcp"] - [x, y, z + sag_lift(x, y)])))
                 worst_tilt = max(worst_tilt, math.degrees(math.acos(min(1, -f["pointing"][2]))))
                 ca = math.degrees(math.atan2(f["open_dir"][1], f["open_dir"][0]))
                 worst_yaw = max(worst_yaw, abs(_wrap90(ca - yaw)))
