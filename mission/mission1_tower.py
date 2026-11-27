@@ -46,17 +46,12 @@ TOWER_Y = TOWER_R * math.sin(math.radians(TOWER_ANGLE))
 
 # ── 놓기 ─────────────────────────────────────────────────────────────────────────
 APPROACH_CLEAR = 5.0   # 탑 위로 들어갈 때 든 블록 바닥이 탑 꼭대기보다 이만큼 위
-SLOW_FROM = 12.0       # 계산상 닿는 높이보다 이만큼 위부터 천천히
-SLOW_STEP = 1.0        # 천천히 내려갈 때 한 번에 [mm]
+SLOW_FROM = 12.0       # 계산상 닿는 높이보다 이만큼 위부터 천천히 (닿음 기준: moves.LOAD_JUMP_PCT, LAG_DEG)
 PRESS_LIMIT = 3.0      # 계산상 닿는 높이보다 최대 이만큼 더 내려감 (그때까지 변화가 없으면 그냥 놓음)
-LOAD_JOINTS = ("shoulder_lift", "elbow_flex", "wrist_flex")
-LOAD_JUMP_PCT = 8.0    # 세 관절 부하 변화의 합이 이만큼(%) 넘으면 닿은 것  ※ 실측으로 조정
-LAG_DEG = 1.5          # 관절이 목표보다 이만큼 못 따라오면 닿은 것
 CARRY_MIN_Z = CUBE_SIZE_MM + 5.0 + mb.GRASP_Z   # 블록을 들고 다른 블록 위로 지나갈 때 집게 끝 최소 (경고용)
 MIN_SCORE = 0.5
 PICK_TRIES = 3
 
-ADDR_PRESENT_LOAD = (60, 2)   # STS3215: 0~1000 = 0~100%, 10번 비트 = 방향
 LETTERS = {"R": Color.RED, "G": Color.GREEN, "B": Color.BLUE}
 
 
@@ -66,12 +61,6 @@ def parse_order(text: str) -> list[Color]:
     if bad or not letters:
         raise ValueError(f"R, G, B 로만 입력하세요 (예: RGBRGB). 잘못된 글자: {''.join(bad) or '없음'}")
     return [LETTERS[ch] for ch in letters]
-
-
-def read_load(arm, name: str) -> float:
-    from go_zero import read_any
-    v = read_any(arm.packet, arm.port, arm.ids[name], ADDR_PRESENT_LOAD)
-    return (-1 if v & 0x400 else 1) * (v & 0x3FF) / 10.0
 
 
 class Tower(Moves):
@@ -98,36 +87,10 @@ class Tower(Moves):
             return "옮기다 떨어뜨림"
         slow_start = min(top, touch + SLOW_FROM)
         m.vertical(TOWER_X, TOWER_Y, top, slow_start, TOWER_YAW)
-        z, how = self.descend_until_contact(slow_start, touch)
+        z, how = self.descend_until_contact(TOWER_X, TOWER_Y, TOWER_YAW, slow_start, touch - PRESS_LIMIT, touch)
         m.gripper(mb.GRIPPER_OPEN)
-        m.vertical(TOWER_X, TOWER_Y, z, top, TOWER_YAW)
+        self.retreat_up(top, TOWER_YAW)   # 그리퍼가 열리는 반대 방향으로 4mm → 수직으로 올라감
         return f"성공 ({how})"
-
-    def descend_until_contact(self, z_from: float, touch: float):
-        """1mm씩 내려가며 부하·뒤처짐을 본다. 반환 (멈춘 집게 끝 z, 설명)."""
-        floor = touch - PRESS_LIMIT
-        if self.arm is None:
-            self.m.vertical(TOWER_X, TOWER_Y, z_from, touch, TOWER_YAW)
-            return touch, "dry-run: 계산 높이에서 놓음"
-        arm = self.arm
-        time.sleep(0.15)
-        base = {n: read_load(arm, n) for n in LOAD_JOINTS}
-        z, log = z_from, []
-        while z > floor:
-            self.check()
-            z = max(floor, z - SLOW_STEP)
-            q = ik.ik_grasp(TOWER_X, TOWER_Y, z, TOWER_YAW, self.limits)
-            goal = {n: arm.deg_to_raw(n, q[n]) for n in ik.JOINTS}
-            arm.move_together(goal, self.check, settle=0.05, correct=False)  # 처짐 보정 끔 (닿았을 때 더 밀지 않게)
-            self.m.q = q
-            jump = sum(abs(read_load(arm, n) - base[n]) for n in LOAD_JOINTS)
-            lag = max(abs(arm.present(n) - goal[n]) * 360 / 4095 for n in LOAD_JOINTS)
-            log.append(f"{z:.0f}:{jump:.0f}%/{lag:.1f}°")
-            if jump > LOAD_JUMP_PCT or lag > LAG_DEG:
-                print(f"    부하 기록 (높이:부하변화/뒤처짐) {' '.join(log)}")
-                return z, f"닿음 감지 z={z:.1f} (계산 {touch:.1f}), 부하 +{jump:.0f}%, 뒤처짐 {lag:.1f}°"
-        print(f"    부하 기록 (높이:부하변화/뒤처짐) {' '.join(log)}")
-        return z, f"⚠️ 변화 없이 z={z:.1f}까지 내려와 놓음 (계산 {touch:.1f})"
 
 
 def choose(scene, color: Color, skipped):

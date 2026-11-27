@@ -15,6 +15,22 @@ from mission.make_pairs import PHOTO_DEG
 SAFE_R = 160.0                       # 블록을 들고 멀리 옮길 때 지나가는 반경 (수직 자세 최대 높이가 가장 높은 곳)
 CARRY_MIN_Z = 25.0 + 5.0 + mb.GRASP_Z  # 든 블록 바닥이 다른 블록(25mm)보다 5mm 위 = 집게 끝 35mm (경고 기준)
 
+# ── 놓기: 닿을 때까지 천천히 내려가기 ─────────────────────────────────────────────
+SLOW_STEP = 1.0        # 천천히 내려갈 때 한 번에 [mm]
+LOAD_JOINTS = ("shoulder_lift", "elbow_flex", "wrist_flex")
+LOAD_JUMP_PCT = 8.0    # 세 관절 부하 변화의 합이 이만큼(%) 넘으면 닿은 것  ※ 실측으로 조정
+LAG_DEG = 1.5          # 관절이 명령 각도를 이만큼 못 따라오면 닿은 것 (뒤처짐)
+ADDR_PRESENT_LOAD = (60, 2)   # STS3215: 0~1000 = 0~100%, 10번 비트 = 방향
+# ── 놓은 뒤: 옆으로 비켜 올라오기 ───────────────────────────────────────────────
+RETREAT_SIDE_MM = 4.0  # 그리퍼가 열리는 반대 방향으로 이만큼 옮긴 뒤 올라감 (고정 집게가 블록 옆면을 긁지 않게)
+
+
+def read_load(arm, name: str) -> float:
+    """현재 부하 [%] (부호 = 방향)."""
+    from go_zero import read_any
+    v = read_any(arm.packet, arm.port, arm.ids[name], ADDR_PRESENT_LOAD)
+    return (-1 if v & 0x400 else 1) * (v & 0x3FF) / 10.0
+
 
 class Moves:
     def __init__(self, m: mb.Mover, arm, cal, limits, check):
@@ -36,6 +52,60 @@ class Moves:
     def go_above(self, x, y, z, yaw):
         """기본 자세에서 (x, y) 위로 바로 가기. 그리퍼는 벌림."""
         self.m.pose(x, y, z, yaw, gripper=mb.GRIPPER_OPEN)
+
+    def descend_until_contact(self, x, y, yaw, z_from, z_bottom, touch):
+        """(x, y) = 블록 중심. 집게 끝 z_from에서 1mm씩 z_bottom까지 수직으로 내려가며
+        부하(LOAD_JUMP_PCT) · 뒤처짐(LAG_DEG)을 본다. 둘 중 하나라도 넘으면 그 자리에서 멈춘다.
+        touch = 계산상 닿는 집게 끝 높이 (출력용). 처짐 보정은 끈다 (닿았을 때 더 밀지 않게).
+        반환 (멈춘 집게 끝 z, 설명)."""
+        import math
+        import time
+        if self.arm is None:
+            self.m.vertical(x, y, z_from, touch, yaw)
+            return touch, "dry-run: 계산 높이에서 놓음"
+        arm = self.arm
+        time.sleep(0.15)
+        base = {n: read_load(arm, n) for n in LOAD_JOINTS}
+        z, log = z_from, []
+        while z > z_bottom:
+            self.check()
+            z = max(z_bottom, z - SLOW_STEP)
+            q = ik.ik_grasp(x, y, z, yaw, self.limits)
+            goal = {n: arm.deg_to_raw(n, q[n]) for n in ik.JOINTS}
+            arm.move_together(goal, self.check, settle=0.05, correct=False)
+            self.m.q = q
+            jump = sum(abs(read_load(arm, n) - base[n]) for n in LOAD_JOINTS)
+            lag = max(abs(arm.present(n) - goal[n]) * 360 / 4095 for n in LOAD_JOINTS)
+            log.append(f"{z:.0f}:{jump:.0f}%/{lag:.1f}°")
+            if jump > LOAD_JUMP_PCT or lag > LAG_DEG:
+                print(f"    부하 기록 (집게 끝 높이:부하변화/뒤처짐) {' '.join(log)}")
+                return z, f"닿음 감지 z={z:.1f} (계산 {touch:.1f}), 부하 +{jump:.0f}%, 뒤처짐 {lag:.1f}°"
+        print(f"    부하 기록 (집게 끝 높이:부하변화/뒤처짐) {' '.join(log)}")
+        return z, f"⚠️ 감지 없이 바닥 한계 z={z:.1f}까지 내려와 놓음 (계산 {touch:.1f}) → 기준값 확인 필요"
+
+    def retreat_up(self, top_z, yaw, side_mm: float = RETREAT_SIDE_MM):
+        """그리퍼를 연 뒤: 지금 높이에서 집게 끝을 '그리퍼가 열리는 반대 방향'으로 side_mm 옮기고
+        (고정 집게가 블록 옆면에서 떨어짐) → 그 자리에서 수직으로 top_z까지 올라간다."""
+        import math
+        m = self.m
+        f = ik.fk(m.q)
+        tcp, od = f["tcp"], f["open_dir"][:2]
+        n = math.hypot(od[0], od[1])
+        x, y, z = tcp[0] - side_mm * od[0] / n, tcp[1] - side_mm * od[1] / n, tcp[2]
+        m._send(ik.ik_topdown(x, y, z, yaw, self.limits), settle=0.1)
+
+        def ok(zz):
+            try:
+                ik.ik_topdown(x, y, zz, yaw, self.limits)
+                return True
+            except ik.Unreachable:
+                return False
+        while top_z > z + 1 and not ok(top_z):   # 비킨 자리에서는 조금 덜 올라갈 수 있음
+            top_z -= 1.0
+        steps = max(1, math.ceil((top_z - z) / mb.DESCENT_STEP))
+        for i in range(1, steps + 1):
+            zi = z + (top_z - z) * i / steps
+            m._send(ik.ik_topdown(x, y, zi, yaw, self.limits), settle=0.0 if i < steps else 0.15)
 
     def carry(self, x, y, z, yaw, label="", gripper=None):
         """지금 자리(블록을 든 채) → (x, y, z). 바로 가면 관절 보간 중 팔이 처지므로,
