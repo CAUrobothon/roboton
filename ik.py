@@ -292,6 +292,93 @@ def _solve_roll(q: dict, yaw_deg: float) -> float:
     return _wrap90(yaw_deg - a0) * sign
 
 
+# ── 수평 자세 (집게가 회전축에서 바깥쪽을 수평으로 가리킴) ──────────────────────────────────
+# 수직 자세는 2+3+4번 합이 90°, 수평(바깥쪽)은 0° (0° 자세에서 집게가 정면을 수평으로 봄).
+# 블록은 수직으로 집은 뒤 "집게가 닫히는 축 = 옆(접선)"으로 맞추고 그 축을 중심으로 90° 눕힌다 → 반듯한 정육면체 그대로.
+# 집게 기준 블록 위치(수직으로 집을 때와 같은 관계): 블록 중심 = TCP + GRASP_OFFSET·open_dir - SIDE_CENTER_BACK·pointing
+SIDE_CENTER_BACK_MM = 12.5 - 5.0   # 블록 중심이 집게 끝보다 집게 방향 반대로 7.5mm (수직 집기: 집게 끝 = 바닥 위 5mm)
+
+
+def _ik_once_side(x: float, y: float, z: float, roll_deg: float, elbow_up: bool = True) -> dict:
+    """_ik_once 와 같은 계산인데 2+3+4번 합 = 0° (집게 수평, 바깥쪽). 손목 회전은 roll_deg 그대로."""
+    p = world_to_robot(x, y, z)
+    pan = -math.degrees(math.atan2(p[1], p[0]))
+    r = math.hypot(p[0], p[1])
+    gx, gz = PC["G"]
+    wx, wz = r - gx, p[2] - gz          # 손목점 = TCP - G (0° 자세 그대로, 회전 없음)
+    sx, sz = PC["S"]
+    dx, dz = wx - sx, wz - sz
+    d = math.hypot(dx, dz)
+    L1, L2 = PC["L1"], PC["L2"]
+    if d > L1 + L2 or d < abs(L1 - L2):
+        raise Unreachable(f"팔이 닿지 않음 (필요 {d:.1f}mm, 가능 {abs(L1 - L2):.1f}~{L1 + L2:.1f}mm)")
+    gamma = math.degrees(math.acos((L1 ** 2 + d ** 2 - L2 ** 2) / (2 * L1 * d))) * (1 if elbow_up else -1)
+    a_up = math.degrees(math.atan2(dz, dx)) + gamma
+    ex = sx + L1 * math.cos(math.radians(a_up))
+    ez = sz + L1 * math.sin(math.radians(a_up))
+    a_fo = math.degrees(math.atan2(wz - ez, wx - ex))
+    wrap = lambda a: (a + 180.0) % 360.0 - 180.0   # 같은 각도를 -180~180°로 (예: +284° = -76°)
+    q2 = wrap(PC["A1"] - a_up)
+    q3 = wrap((PC["A2"] - a_fo) - q2)
+    q4 = wrap(0.0 - q2 - q3)
+    q = _to_motor({"shoulder_pan": pan, "shoulder_lift": q2, "elbow_flex": q3, "wrist_flex": q4, "wrist_roll": 0.0})
+    q["wrist_roll"] = roll_deg
+    return q
+
+
+def ik_side(x: float, y: float, z: float, roll_deg: float, limits: Limits | None = None,
+            tol_mm: float = 0.01) -> dict:
+    """집게를 수평(회전축에서 바깥쪽)으로 두고 TCP를 (x, y, z)에. 팔꿈치 위 해가 안 되면 아래 해도 본다."""
+    target = np.array([x, y, z], dtype=float)
+    last = None
+    for elbow_up in (True, False):
+        aim = target.copy()
+        try:
+            for _ in range(10):
+                q = _ik_once_side(*aim, roll_deg, elbow_up)
+                err = fk(q)["tcp"] - target
+                if np.linalg.norm(err) < tol_mm:
+                    break
+                aim -= err
+            else:
+                raise Unreachable(f"보정이 수렴하지 않음 (남은 오차 {np.linalg.norm(err):.2f}mm)")
+            if limits is not None:
+                limits.check(q)
+            return q
+        except Unreachable as e:
+            last = e
+    raise last
+
+
+def side_roll(x: float, y: float, z: float) -> float:
+    """수평 자세에서 집게가 닫히는 축(open_dir)이 수평(= 옆/접선)이 되는 손목(5번) 각도 중 0°에 가까운 것."""
+    q = _ik_once_side(x, y, z, 0.0)
+    best = None
+    for r10 in range(-1800, 1801, 5):
+        r = r10 / 10
+        oz = abs(fk({**q, "wrist_roll": r})["open_dir"][2])
+        if oz < 0.02 and (best is None or abs(r) < abs(best)):
+            best = r
+    if best is None:
+        raise Unreachable("집게 닫히는 축을 수평으로 만드는 손목 각도가 없음")
+    return best
+
+
+def ik_side_grasp(x: float, y: float, z: float, roll_deg: float, limits: Limits | None = None) -> dict:
+    """(x, y, z) = 들고 있는 블록의 중심. 수평 자세에서 블록 중심이 그 점에 오도록 TCP를 맞춘다.
+    블록 중심 = TCP + GRASP_OFFSET·open_dir - SIDE_CENTER_BACK·pointing (수직으로 집을 때와 같은 관계)."""
+    tx, ty, tz = x, y, z
+    for _ in range(10):
+        q = ik_side(tx, ty, tz, roll_deg, limits)
+        f = fk(q)
+        c = f["tcp"] + GRASP_OFFSET_MM * f["open_dir"] - SIDE_CENTER_BACK_MM * f["pointing"]
+        e = np.array([x, y, z]) - c
+        if np.linalg.norm(e) < 0.05:
+            return q
+        tx, ty, tz = tx + e[0], ty + e[1], tz + e[2]
+    return ik_side(tx, ty, tz, roll_deg, limits)
+
+
 # ── 자체 검증 ───────────────────────────────────────────────────────────────────
 def _self_test():
     np.set_printoptions(precision=2, suppress=True)
