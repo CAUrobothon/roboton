@@ -38,7 +38,9 @@ from vision_interface import Color, localize  # noqa: E402
 from vision_interface.rules import CUBE_SIZE_MM, MISSION_A_ZONE1  # noqa: E402
 
 # ── 탑 위치 ──────────────────────────────────────────────────────────────────────
-TOWER_R = 220.0        # 회전축에서 탑 중심까지 [mm]. 수직(1~2층)과 나중의 수평(3층~)이 둘 다 닿는 거리
+# 회전축에서 탑 중심까지 [mm]. 대회장 계산(2026-11-28): 반경 222~224 에서 1~2층 수직 + 3~9층 수평이 이어짐
+# (220 이하는 4층 수평이 안 되고, 226 이상은 2층 수직이 안 됨). 2층은 들어갈 때 틈 3mm 로 (APPROACH_CLEAR_L2)
+TOWER_R = 223.0
 TOWER_ANGLE = 70.0     # +x(오른쪽)에서 반시계 [deg]. 탑 구역 60~120°. 기둥(정면)을 피해 70° (반대쪽은 110°)
 TOWER_YAW = 0.0        # 탑 블록 방향 [deg]
 TOWER_X = TOWER_R * math.cos(math.radians(TOWER_ANGLE))
@@ -51,6 +53,7 @@ HOME_TOWER_EXCLUDE_MM = 20.0
 
 # ── 놓기 ─────────────────────────────────────────────────────────────────────────
 APPROACH_CLEAR = 5.0   # 탑 위로 들어갈 때 든 블록 바닥이 탑 꼭대기보다 이만큼 위
+APPROACH_CLEAR_L2 = 3.0  # 2층만: 반경 223 에서 수직 자세로 올라갈 수 있는 높이가 빠듯해서 틈을 3mm 로
 # 놓기: 계산상 닿는 높이 + SLOW_FROM 까지 보통 속도 → 그 아래는 SLOW_SPEED_DEG 로 1mm씩
 # → 블록 바닥이 아래 면 + RELEASE_GAP (집게 끝 = 닿는 높이 + RELEASE_GAP) 에서 놓기.
 # 부하로 닿음을 판단하지 않음 (2026-11-28 실측: (0,235)에서 첫 1mm에 부하가 20% 튀어 11mm 위에서 놓음).
@@ -83,7 +86,7 @@ class Tower(Moves):
         surface = CUBE_SIZE_MM * (level - 1)          # 아래 블록 윗면 (1층이면 판)
         touch = surface + mb.GRASP_Z                  # 든 블록 바닥이 surface에 닿는 집게 끝 높이
         top = self.m.travel_z(self.tx, self.ty, TOWER_YAW)
-        need = touch + APPROACH_CLEAR
+        need = touch + (APPROACH_CLEAR_L2 if level == 2 else APPROACH_CLEAR)
         if top < need:
             raise ik.Unreachable(f"{level}층: 수직 자세로는 탑 위 {need:.0f}mm까지 못 올라감 (최대 {top:.0f}mm)")
         self.m.check_reachable(self.tx, self.ty, TOWER_YAW, (top, touch + RELEASE_GAP))
