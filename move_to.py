@@ -17,7 +17,8 @@
     open 50         ← 그리퍼를 원하는 값(0~100)으로. close 0 = 끝까지 닫기
     home            ← 시작 자세로 돌아가기
     side 0 235 100  ← 집게를 회전축에서 바깥쪽으로 수평으로 뻗은 자세 (집게 끝 = 좌표). 빈 손 시험용.
-                       가는 길 전체를 미리 검사해서 너무 낮아지면 거부
+                       가는 길 전체를 미리 검사해서 너무 낮아지면 거부.
+                       실측 보정: --side-pitch 13 (집게 끝 위로), --side-roll -6 (비틀림) — side 명령에만 적용
 
 블록 잡기 테스트:
     python move_to.py --base-z 0 --min-z 3
@@ -94,7 +95,15 @@ def main():
     parser.add_argument("--pan-offset", type=float, default=None,
                         help=f"1번 회전 0° 보정 [도] 시험용. 생략하면 ik.py 값 ({ik.JOINT_OFFSET_DEG['shoulder_pan']:+.1f}). "
                              "+ = 시계방향으로 돌려 보냄")
+    # 실측 (2026-11-28, side 0 235 100, 빈 손, 폰 수평계): 보정 없이 처짐 10.2° · 비틀림 7.5°
+    # → 10/+7.5 일 때 처짐 2.6° · 비틀림 13.5° → 13/-6 일 때 둘 다 2° 이내
+    parser.add_argument("--side-pitch", type=float, default=13.0,
+                        help="side 명령에서만: 집게 끝을 이만큼 위로 [도] (4번 -값). 실측으로 맞춘 값 13")
+    parser.add_argument("--side-roll", type=float, default=-6.0,
+                        help="side 명령에서만: 5번을 이만큼 더 돌림 [도]. 실측으로 맞춘 값 -6")
     args = parser.parse_args()
+    if abs(args.side_pitch) > 20 or abs(args.side_roll) > 20:
+        sys.exit("--side-pitch, --side-roll 은 -20~20 사이로 지정하세요.")
     if args.pan_offset is not None:
         if abs(args.pan_offset) > 10:
             sys.exit("--pan-offset 은 -10~10 사이로 지정하세요.")
@@ -142,6 +151,10 @@ def main():
                     x, y, z, _ = parse_target(text[4:], args.frame)
                     roll = ik.side_roll(x, y, z)
                     q = ik.ik_side(x, y, z, roll, limits)
+                    # 실측 보정 (수평 자세에서만): 집게 끝이 처진 만큼 4번을 빼서 위로, 비틀린 만큼 5번을 돌림
+                    q["wrist_flex"] -= args.side_pitch
+                    q["wrist_roll"] += args.side_roll
+                    limits.check(q)
                     pts = check_heights(q)
                     now_deg = {n: to_deg(arm.present(n), cal[n]) for n in names}
                     # 지금 자세 → 목표까지 가는 길 전체 검사 (수직 → 수평은 집게를 크게 휘두름)
@@ -157,6 +170,8 @@ def main():
                     print(f"  ✗ {e}")
                     continue
                 f = ik.fk(q)
+                print(f"  보정: 4번 -{args.side_pitch:.1f}° (집게 끝 위로), 5번 {args.side_roll:+.1f}° (비틀림) "
+                      "→ 아래 '집게 방향'은 보정이 들어간 계산값이라 수평이 아니게 보이는 게 정상")
                 print(f"  수평 자세: 집게 끝 ({x:.1f}, {y:.1f}, {z:.1f}), 집게 방향 "
                       f"({f['pointing'][0]:+.2f}, {f['pointing'][1]:+.2f}, {f['pointing'][2]:+.2f}), 닫히는 축 "
                       f"({f['open_dir'][0]:+.2f}, {f['open_dir'][1]:+.2f}, {f['open_dir'][2]:+.2f})")
