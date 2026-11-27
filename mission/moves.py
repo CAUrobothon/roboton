@@ -32,6 +32,11 @@ ADDR_PRESENT_LOAD = (60, 2)   # STS3215: 0~1000 = 0~100%, 10번 비트 = 방향
 # 0 = 지금까지와 같음. 못 집을 때만 ±90° 더 돌려 고정 집게를 블록의 다른 면에 댐 (경기장 끝 블록).
 # 180°는 쓰지 않음 (옆면이면 반경 ~247까지 닿아서 충분, 5번 실제 각도 ±135° 이내)
 ROLL_CHOICES = (0, 1, -1)
+# ── 탑 피하기 (Moves.avoid 가 있을 때만 = 미션 1 --home) ────────────────────────────
+AVOID_R_HOLD = 50.0    # 블록을 들고 있을 때 집게 끝이 탑 중심에서 이만큼 안이면 위험 (든 블록 33 + 탑 18)
+AVOID_R_EMPTY = 40.0   # 빈 손일 때
+AVOID_CLEAR = 10.0     # 탑 꼭대기보다 이만큼 위로 지나가면 괜찮음
+AVOID_INNER = 70.0     # 돌아갈 때 탑보다 이만큼 안쪽(로봇 쪽) 반경으로
 RETREAT_SIDE_MM = 6.0  # 그리퍼가 열리는 반대 방향으로 이만큼 옮긴 뒤 올라감 (고정 집게가 블록 옆면을 긁지 않게)
 
 
@@ -44,6 +49,8 @@ def read_load(arm, name: str) -> float:
 
 class Moves:
     home_deg = MISSION_HOME_DEG   # go_photo 가 돌아가는 기본 자세 (미션 1 --home 은 make_pairs 기본 자세로 바꿈)
+    # 탑 피하기 (미션 1 --home 만): (탑 x, 탑 y, 탑 꼭대기 z). None 이면 피하지 않음 (지금까지와 같음)
+    avoid: tuple[float, float, float] | None = None
 
     def __init__(self, m: mb.Mover, arm, cal, limits, check):
         self.m, self.arm, self.cal, self.limits, self.check = m, arm, cal, limits, check
@@ -52,8 +59,80 @@ class Moves:
         from go_zero import to_deg
         self.m.q = {n: to_deg(self.arm.present(n), self.cal[n]) for n in ik.JOINTS}
 
+    # ── 탑 피하기 ─────────────────────────────────────────────────────────────────
+    def _path_hits(self, q_a, q_b, radius) -> bool:
+        """관절 보간 경로(40등분)에서 집게 끝이 탑 중심 radius 안을 탑 꼭대기 + AVOID_CLEAR 보다 낮게 지나가나."""
+        import math
+        if self.avoid is None:
+            return False
+        tx, ty, top = self.avoid
+        for s in range(1, 41):
+            p = ik.fk({n: q_a[n] + (q_b[n] - q_a[n]) * s / 40 for n in ik.JOINTS})["tcp"]
+            if math.hypot(p[0] - tx, p[1] - ty) < radius and p[2] < top + AVOID_CLEAR:
+                return True
+        return False
+
+    def _detour_qs(self, q_goal, yaw) -> list:
+        """탑을 안쪽(로봇 쪽)으로 돌아가는 중간 자세들: 지금 자리에서 위로 → 탑보다 AVOID_INNER 안쪽 반경으로 →
+        그 반경을 따라 목표 방향까지. 각 점은 그 자리에서 갈 수 있는 가장 높은 곳(65mm 이하)."""
+        import math
+        tx, ty, _ = self.avoid
+        t0, t1 = ik.fk(self.m.q)["tcp"], ik.fk(q_goal)["tcp"]
+        r_in = math.hypot(tx, ty) - AVOID_INNER
+        if r_in < 95.0:                       # 너무 가까우면 바깥으로
+            r_in = math.hypot(tx, ty) + AVOID_INNER
+        a0, a1 = math.atan2(t0[1], t0[0]), math.atan2(t1[1], t1[0])
+        da = (a1 - a0 + math.pi) % (2 * math.pi) - math.pi
+        n = max(1, math.ceil(abs(math.degrees(da)) / 15.0))
+        pts = [(float(t0[0]), float(t0[1]))] + [(r_in * math.cos(a0 + da * i / n), r_in * math.sin(a0 + da * i / n))
+                                                for i in range(0, n + 1)]
+        qs = []
+        for x, y in pts:
+            top = self._travel_z_tcp(x, y, yaw)
+            if top is None:
+                raise ik.Unreachable(f"탑을 피해 돌아갈 경로 ({x:.0f}, {y:.0f})에 닿지 않음")
+            qs.append(ik.ik_topdown(x, y, top, yaw, self.limits))
+        return qs
+
+    def _travel_z_tcp(self, x, y, yaw) -> float | None:
+        """집게 끝 (x, y) 위에서 갈 수 있는 가장 높은 곳 - 2 (65mm 이하)."""
+        def ok(z):
+            try:
+                ik.ik_topdown(x, y, z, yaw, self.limits)
+                return True
+            except ik.Unreachable:
+                return False
+        if ok(mb.TRAVEL_Z_MAX):
+            return mb.TRAVEL_Z_MAX
+        if not ok(mb.GRASP_Z):
+            return None
+        lo, hi = mb.GRASP_Z, mb.TRAVEL_Z_MAX
+        for _ in range(12):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if ok(mid) else (lo, mid)
+        return max(mb.GRASP_Z, lo - 2.0)
+
+    def safe_send(self, q_goal, *, holding: bool, yaw: float = 0.0, label="", gripper=None, settle=0.15):
+        """q_goal 로 이동. 탑(avoid)에 걸리면 탑을 안쪽으로 돌아서 간다. avoid 가 없으면 바로 간다."""
+        radius = AVOID_R_HOLD if holding else AVOID_R_EMPTY
+        if self._path_hits(self.m.q, q_goal, radius):
+            print(f"    ({label}: 탑을 피해 안쪽으로 돌아감)")
+            for q in self._detour_qs(q_goal, yaw):
+                if self._path_hits(self.m.q, q, radius):
+                    raise ik.Unreachable(f"{label}: 탑을 피해 갈 경로를 못 찾음")
+                self._waypoint(q, label, gripper)
+                gripper = None
+            if self._path_hits(self.m.q, q_goal, radius):
+                raise ik.Unreachable(f"{label}: 탑을 피해 갈 경로를 못 찾음")
+        self.m._send(q_goal, settle=settle, label=label, gripper=gripper)
+
     def go_photo(self):
-        """기본 자세(self.home_deg, 보통 MISSION_HOME_DEG)로 바로 돌아가기. 그리퍼는 벌림."""
+        """기본 자세(self.home_deg, 보통 MISSION_HOME_DEG)로 바로 돌아가기. 그리퍼는 벌림.
+        탑 피하기(avoid)가 켜져 있으면 탑에 걸리는 경로는 돌아서 간다."""
+        if self.avoid is not None and self._path_hits(self.m.q, self.home_deg, AVOID_R_EMPTY):
+            print("    (기본 자세로: 탑을 피해 안쪽으로 돌아감)")
+            for q in self._detour_qs(self.home_deg, 0.0):
+                self._waypoint(q, "기본 자세로")
         if self.arm is None:
             self.m._send(dict(self.home_deg))
             return
@@ -226,7 +305,10 @@ class Moves:
         k, tz = self.choose_roll(x, y, yaw)   # 보통 k=0 (지금과 같음). 경기장 끝이면 손목 ±90°
         if k:
             print(f"    (경기장 끝 블록: 손목을 {90 * k:+d}° 더 돌려 고정 집게를 다른 면에 대고 잡음)")
-        if from_photo:
+        if self.avoid is not None:   # 미션 1 --home: 탑을 피해서 블록 위로
+            self.safe_send(self._grasp_q(x, y, tz, yaw, k), holding=False, yaw=yaw, label="블록 위로",
+                           gripper=mb.GRIPPER_OPEN)
+        elif from_photo:
             self._pose_k(x, y, tz, yaw, k, gripper=mb.GRIPPER_OPEN)
         else:
             self.carry(x, y, tz, yaw, label="블록 위로", gripper=mb.GRIPPER_OPEN, roll_quarter=k)  # 첫 중간점에서 벌림

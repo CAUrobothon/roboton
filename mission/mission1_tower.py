@@ -86,7 +86,11 @@ class Tower(Moves):
     def place(self, level: int) -> str:
         m = self.m
         top, touch = self.level_heights(level)
-        m.pose(self.tx, self.ty, top, TOWER_YAW, min_path_z=CARRY_MIN_Z, label=f"{level}층 탑 위로")
+        if self.avoid is not None:   # --home: 탑을 피해서 탑 위로 (블록을 든 채)
+            self.safe_send(ik.ik_grasp(self.tx, self.ty, top, TOWER_YAW, self.limits), holding=True,
+                           yaw=TOWER_YAW, label=f"{level}층 탑 위로")
+        else:
+            m.pose(self.tx, self.ty, top, TOWER_YAW, min_path_z=CARRY_MIN_Z, label=f"{level}층 탑 위로")
         if not m.holding():
             m.gripper(mb.GRIPPER_OPEN)
             return "옮기다 떨어뜨림"
@@ -119,8 +123,13 @@ def skip_reason(c, color: Color, skipped, home_tower=None) -> str | None:
 
 
 def choose(scene, color: Color, skipped, home_tower=None):
+    """같은 색 중: 대회 = 회전축에서 가까운 것부터, --home = 탑에서 가까운 것부터 (탑이 낮을 때 탑 근처를 먼저 치움)."""
     cands = [c for c in scene.cubes if skip_reason(c, color, skipped, home_tower) is None]
-    return min(cands, key=lambda c: c.pose.r_mm) if cands else None
+    if not cands:
+        return None
+    if home_tower is not None:
+        return min(cands, key=lambda c: math.hypot(c.pose.x_mm - home_tower[0], c.pose.y_mm - home_tower[1]))
+    return min(cands, key=lambda c: c.pose.r_mm)
 
 
 def main():
@@ -220,6 +229,8 @@ def main():
 
     m = mb.Mover(arm, limits, args.speed, check)
     tower = Tower(m, arm, cal, limits, check)
+    if args.home:   # --home: 이동할 때 탑을 피함 (탑 높이는 쌓을 때마다 갱신)
+        tower.avoid = (tower.tx, tower.ty, 0.0)
     built: list[Color] = []
     try:
         if arm:
@@ -241,22 +252,41 @@ def main():
             skipped: list[tuple[float, float]] = []
             placed = False
             for attempt in range(PICK_TRIES):
-                check()
-                show(status=f"level {level}: looking for {color.value}")
-                scene = localize(source.get_scene(), p2w)
-                cube = choose(scene, color, skipped, home_tower)
-                marks = {id(c): skip_reason(c, color, skipped, home_tower) for c in scene.cubes}
-                show(scene, marks, cube, f"level {level}: " + (f"picking {color.value}" if cube else
-                                                               f"no usable {color.value} block"))
+                # 블록 찾기: 못 찾으면 끝내지 않고, 기본 자세로 비켜서 1초마다 다시 본다 (q 키 · 3분 제한으로만 끝남)
+                looks = 0
+                while True:
+                    check()
+                    show(status=f"level {level}: looking for {color.value}"
+                         + (f" (retry {looks})" if looks else ""))
+                    scene = localize(source.get_scene(), p2w)
+                    cube = choose(scene, color, skipped, home_tower)
+                    marks = {id(c): skip_reason(c, color, skipped, home_tower) for c in scene.cubes}
+                    show(scene, marks, cube, f"level {level}: " + (f"picking {color.value}" if cube else
+                                                                   f"no usable {color.value} block"))
+                    if cube is not None:
+                        break
+                    looks += 1
+                    if looks == 1:   # 처음 못 찾았을 때만 목록 출력
+                        where = "보이는 곳" if args.home else "구역 1"
+                        print(f"[{level}층] {color.value} 블록을 {where}에서 찾지 못함. 카메라가 본 블록:")
+                        for c in scene.cubes:
+                            p = c.pose
+                            print(f"     {c.color.value:7} ({p.x_mm:6.0f}, {p.y_mm:6.0f})  {p.bearing_deg:4.0f}°  "
+                                  f"r{p.r_mm:4.0f}  → {marks[id(c)]}")
+                        if not scene.cubes:
+                            print("     (없음)")
+                    if args.dry_run:     # 가짜 배치는 바뀌지 않으니 다시 봐도 같음
+                        break
+                    if not at_home:
+                        print("  → 팔이 가릴 수 있으니 기본 자세로 비켜서 다시 찾기")
+                        tower.go_photo()
+                        at_home = True
+                    else:
+                        if looks % 5 == 0:
+                            print(f"  … 아직 못 찾음 ({looks}번째). 블록 위치·색을 확인하세요 (q = 정지)")
+                        time.sleep(1.0)
                 if cube is None:
-                    where = "보이는 곳" if args.home else "구역 1"
-                    print(f"[{level}층] {color.value} 블록을 {where}에서 찾지 못함 → 중단. 카메라가 본 블록:")
-                    for c in scene.cubes:
-                        p = c.pose
-                        print(f"     {c.color.value:7} ({p.x_mm:6.0f}, {p.y_mm:6.0f})  {p.bearing_deg:4.0f}°  "
-                              f"r{p.r_mm:4.0f}  → {marks[id(c)]}")
-                    if not scene.cubes:
-                        print("     (없음)")
+                    print(f"[{level}층] {color.value} 블록 없음 → 중단")
                     break
                 p = cube.pose
                 yaw = p.yaw_deg or 0.0
@@ -289,6 +319,8 @@ def main():
             if not placed:
                 break
             built.append(color)
+            if tower.avoid is not None:
+                tower.avoid = (tower.tx, tower.ty, CUBE_SIZE_MM * len(built))   # 탑 꼭대기 높이 갱신
 
     except mb.StopRequested as e:
         print(f"\n정지: {e}")
