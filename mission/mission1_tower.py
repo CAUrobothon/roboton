@@ -33,7 +33,7 @@ import mission  # noqa: E402,F401
 import ik  # noqa: E402
 import mission_b as mb  # noqa: E402  (검증된 동작 Mover, 그리퍼 값, 키 입력)
 from mission.make_pairs import make_detector  # noqa: E402  (비전 검출기 연결)
-from mission.moves import MISSION_HOME_DEG, Moves  # noqa: E402  (기본 자세 · 블록 위로 · 집기)
+from mission.moves import Moves  # noqa: E402  (기본 자세 · 블록 위로 · 집기)
 from vision_interface import Color, localize  # noqa: E402
 from vision_interface.rules import CUBE_SIZE_MM, MISSION_A_ZONE1  # noqa: E402
 
@@ -43,6 +43,10 @@ TOWER_ANGLE = 70.0     # +x(오른쪽)에서 반시계 [deg]. 탑 구역 60~120�
 TOWER_YAW = 0.0        # 탑 블록 방향 [deg]
 TOWER_X = TOWER_R * math.cos(math.radians(TOWER_ANGLE))
 TOWER_Y = TOWER_R * math.sin(math.radians(TOWER_ANGLE))
+# --home (집 연습): 탑 (0, 150), 구역 상관없이 보이는 블록 전부 집되 탑 중심 20mm 안은 제외,
+# 기본 자세는 make_pairs 의 새 기본 자세, 탑에 놓은 뒤 기본 자세로 돌아가지 않고 탑 위에서 바로 다음 블록으로
+HOME_TOWER_XY = (0.0, 150.0)
+HOME_TOWER_EXCLUDE_MM = 20.0
 
 # ── 놓기 ─────────────────────────────────────────────────────────────────────────
 APPROACH_CLEAR = 5.0   # 탑 위로 들어갈 때 든 블록 바닥이 탑 꼭대기보다 이만큼 위
@@ -65,40 +69,45 @@ def parse_order(text: str) -> list[Color]:
 
 class Tower(Moves):
     """사진 자세 · 블록 위로 가기 · 집기는 Moves(mission/moves.py), 여기는 탑에 놓기."""
+    tx, ty = TOWER_X, TOWER_Y   # 탑 위치 (--home 이면 HOME_TOWER_XY 로 바꿈)
 
     # ── 탑에 놓기 ─────────────────────────────────────────────────────────────
     def level_heights(self, level: int):
         """(탑 위 이동 높이, 계산상 닿는 집게 끝 높이). 수직 자세로 안 되면 Unreachable."""
         surface = CUBE_SIZE_MM * (level - 1)          # 아래 블록 윗면 (1층이면 판)
         touch = surface + mb.GRASP_Z                  # 든 블록 바닥이 surface에 닿는 집게 끝 높이
-        top = self.m.travel_z(TOWER_X, TOWER_Y, TOWER_YAW)
+        top = self.m.travel_z(self.tx, self.ty, TOWER_YAW)
         need = touch + APPROACH_CLEAR
         if top < need:
             raise ik.Unreachable(f"{level}층: 수직 자세로는 탑 위 {need:.0f}mm까지 못 올라감 (최대 {top:.0f}mm)")
-        self.m.check_reachable(TOWER_X, TOWER_Y, TOWER_YAW, (top, touch - PRESS_LIMIT))
+        self.m.check_reachable(self.tx, self.ty, TOWER_YAW, (top, touch - PRESS_LIMIT))
         return top, touch
 
     def place(self, level: int) -> str:
         m = self.m
         top, touch = self.level_heights(level)
-        m.pose(TOWER_X, TOWER_Y, top, TOWER_YAW, min_path_z=CARRY_MIN_Z, label=f"{level}층 탑 위로")
+        m.pose(self.tx, self.ty, top, TOWER_YAW, min_path_z=CARRY_MIN_Z, label=f"{level}층 탑 위로")
         if not m.holding():
             m.gripper(mb.GRIPPER_OPEN)
             return "옮기다 떨어뜨림"
         slow_start = min(top, touch + SLOW_FROM)
-        m.vertical(TOWER_X, TOWER_Y, top, slow_start, TOWER_YAW)
-        z, how = self.descend_until_contact(TOWER_X, TOWER_Y, TOWER_YAW, slow_start, touch - PRESS_LIMIT, touch)
+        m.vertical(self.tx, self.ty, top, slow_start, TOWER_YAW)
+        z, how = self.descend_until_contact(self.tx, self.ty, TOWER_YAW, slow_start, touch - PRESS_LIMIT, touch)
         m.gripper(mb.GRIPPER_OPEN)
-        self.retreat_up(top, TOWER_YAW)   # 그리퍼가 열리는 반대 방향으로 4mm → 수직으로 올라감
+        self.retreat_up(top, TOWER_YAW)   # 그리퍼가 열리는 반대 방향으로 6mm → 수직으로 올라감
         return f"성공 ({how})"
 
 
-def skip_reason(c, color: Color, skipped) -> str | None:
-    """이 블록을 이번 층에 쓰지 않는 이유 (영어: 카메라 창에 한글이 안 나와서). 쓸 수 있으면 None."""
+def skip_reason(c, color: Color, skipped, home_tower=None) -> str | None:
+    """이 블록을 이번 층에 쓰지 않는 이유 (영어: 카메라 창에 한글이 안 나와서). 쓸 수 있으면 None.
+    home_tower=(x, y) 이면 (--home) 구역 검사 대신 탑 중심 HOME_TOWER_EXCLUDE_MM 안의 블록만 뺀다."""
     p = c.pose
     if c.color != color:
         return "other colour"
-    if not any(s.contains(p.x_mm, p.y_mm) for s in MISSION_A_ZONE1):
+    if home_tower is not None:
+        if math.hypot(p.x_mm - home_tower[0], p.y_mm - home_tower[1]) < HOME_TOWER_EXCLUDE_MM:
+            return f"tower (<{HOME_TOWER_EXCLUDE_MM:.0f}mm)"
+    elif not any(s.contains(p.x_mm, p.y_mm) for s in MISSION_A_ZONE1):
         return "tower zone 60-120deg" if 60 <= p.bearing_deg <= 120 else "out of zone 1"
     if "partial" in c.flags:
         return "hidden (partial)"
@@ -109,8 +118,8 @@ def skip_reason(c, color: Color, skipped) -> str | None:
     return None
 
 
-def choose(scene, color: Color, skipped):
-    cands = [c for c in scene.cubes if skip_reason(c, color, skipped) is None]
+def choose(scene, color: Color, skipped, home_tower=None):
+    cands = [c for c in scene.cubes if skip_reason(c, color, skipped, home_tower) is None]
     return min(cands, key=lambda c: c.pose.r_mm) if cands else None
 
 
@@ -139,6 +148,12 @@ def main():
     print(f"베이스 바닥 z = {args.base_z} ({'집 책상' if args.base_z == 0 else '대회장: 판 윗면 = z 0'})")
     limits = ik.Limits.from_calibration()
 
+    home_tower = HOME_TOWER_XY if args.home else None   # --home: 탑 (0, 150), 구역 상관없이 집기
+    if args.home:
+        from mission.make_pairs import PHOTO_DEG as HOME_POSE   # --home 기본 자세 = make_pairs 새 기본 자세
+        Tower.tx, Tower.ty = HOME_TOWER_XY
+        Tower.home_deg = HOME_POSE
+
     # 수직 자세로 몇 층까지 되는지 미리 계산
     probe = Tower(mb.Mover(None, limits, args.speed, None), None, None, limits, lambda: None)
     reachable = 0
@@ -149,7 +164,11 @@ def main():
         except ik.Unreachable as e:
             print(f"※ {e}")
             break
-    print(f"탑: 반경 {TOWER_R:.0f}mm, {TOWER_ANGLE:.0f}° → ({TOWER_X:.1f}, {TOWER_Y:.1f}), 블록 방향 {TOWER_YAW:.0f}°")
+    if args.home:
+        print(f"탑 (집): ({Tower.tx:.1f}, {Tower.ty:.1f}), 블록 방향 {TOWER_YAW:.0f}° | 구역 상관없이 집기 "
+              f"(탑 중심 {HOME_TOWER_EXCLUDE_MM:.0f}mm 안 제외) | 탑에 놓은 뒤 기본 자세로 안 돌아감")
+    else:
+        print(f"탑: 반경 {TOWER_R:.0f}mm, {TOWER_ANGLE:.0f}° → ({TOWER_X:.1f}, {TOWER_Y:.1f}), 블록 방향 {TOWER_YAW:.0f}°")
     print(f"순서 {''.join(c.value[0].upper() for c in order)} ({len(order)}층) → 수직 자세로 {reachable}층까지 쌓습니다")
     if reachable == 0:
         sys.exit("1층도 놓을 수 없습니다. 탑 위치를 확인하세요.")
@@ -214,9 +233,10 @@ def main():
             t0[0] = time.monotonic()
             print("시작!")
         else:
-            m.q = dict(MISSION_HOME_DEG)
+            m.q = dict(tower.home_deg)
             print("[dry-run] 로봇·카메라 없이 계산만 합니다.\n")
 
+        at_home = True   # 지금 기본 자세인가 (아니면 탑 위에서 바로 다음 블록으로: --home)
         for level, color in enumerate(order, start=1):
             skipped: list[tuple[float, float]] = []
             placed = False
@@ -224,12 +244,13 @@ def main():
                 check()
                 show(status=f"level {level}: looking for {color.value}")
                 scene = localize(source.get_scene(), p2w)
-                cube = choose(scene, color, skipped)
-                marks = {id(c): skip_reason(c, color, skipped) for c in scene.cubes}
+                cube = choose(scene, color, skipped, home_tower)
+                marks = {id(c): skip_reason(c, color, skipped, home_tower) for c in scene.cubes}
                 show(scene, marks, cube, f"level {level}: " + (f"picking {color.value}" if cube else
                                                                f"no usable {color.value} block"))
                 if cube is None:
-                    print(f"[{level}층] {color.value} 블록을 구역 1에서 찾지 못함 → 중단. 카메라가 본 블록:")
+                    where = "보이는 곳" if args.home else "구역 1"
+                    print(f"[{level}층] {color.value} 블록을 {where}에서 찾지 못함 → 중단. 카메라가 본 블록:")
                     for c in scene.cubes:
                         p = c.pose
                         print(f"     {c.color.value:7} ({p.x_mm:6.0f}, {p.y_mm:6.0f})  {p.bearing_deg:4.0f}°  "
@@ -241,22 +262,28 @@ def main():
                 yaw = p.yaw_deg or 0.0
                 label = f"[{level}층] {color.value} (x={p.x_mm:.0f}, y={p.y_mm:.0f}, yaw={yaw:.0f})"
                 try:
-                    if not tower.pick(p.x_mm, p.y_mm, yaw):
+                    if not tower.pick(p.x_mm, p.y_mm, yaw, from_photo=at_home):
                         print(f"{label}: 놓침 → 다른 블록/다시")
                         skipped.append((p.x_mm, p.y_mm))
-                        tower.go_photo()
+                        tower.go_photo()      # 팔이 블록 위에 떠서 카메라를 가리므로 기본 자세로
+                        at_home = True
                         continue
                     result = tower.place(level)
                 except ik.Unreachable as e:
                     print(f"{label}: 건너뜀 — {e}")
                     skipped.append((p.x_mm, p.y_mm))
                     tower.go_photo()
+                    at_home = True
                     continue
                 elapsed = (time.monotonic() - t0[0]) if t0[0] else m.est_s
                 print(f"[{elapsed:6.1f}s] {label}: {result}")
                 if args.dry_run:
                     source.remove(cube)
-                tower.go_photo()
+                if args.home:
+                    at_home = False           # 탑 위에 떠 있는 채로 다음 블록을 봄
+                else:
+                    tower.go_photo()
+                    at_home = True
                 placed = result.startswith("성공")
                 break
             if not placed:

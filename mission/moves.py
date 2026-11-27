@@ -43,6 +43,8 @@ def read_load(arm, name: str) -> float:
 
 
 class Moves:
+    home_deg = MISSION_HOME_DEG   # go_photo 가 돌아가는 기본 자세 (미션 1 --home 은 make_pairs 기본 자세로 바꿈)
+
     def __init__(self, m: mb.Mover, arm, cal, limits, check):
         self.m, self.arm, self.cal, self.limits, self.check = m, arm, cal, limits, check
 
@@ -51,11 +53,11 @@ class Moves:
         self.m.q = {n: to_deg(self.arm.present(n), self.cal[n]) for n in ik.JOINTS}
 
     def go_photo(self):
-        """기본 자세(MISSION_HOME_DEG)로 바로 돌아가기. 그리퍼는 벌림."""
+        """기본 자세(self.home_deg, 보통 MISSION_HOME_DEG)로 바로 돌아가기. 그리퍼는 벌림."""
         if self.arm is None:
-            self.m._send(dict(MISSION_HOME_DEG))
+            self.m._send(dict(self.home_deg))
             return
-        raw = {n: self.arm.deg_to_raw(n, MISSION_HOME_DEG[n]) for n in ik.JOINTS}
+        raw = {n: self.arm.deg_to_raw(n, self.home_deg[n]) for n in ik.JOINTS}
         self.arm.move_together({**raw, "gripper": self.arm.gripper_to_raw(mb.GRIPPER_OPEN)}, self.check)
         self._sync_q()
 
