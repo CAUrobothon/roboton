@@ -12,7 +12,7 @@
 
 실행 (roboton 폴더에서):
     python -m mission.mission1_tower --dry-run --order RGB      # 로봇·카메라 없이 가짜 배치로 계획
-    python -m mission.mission1_tower --base-z 0 --order RGB     # 집 책상
+    python -m mission.mission1_tower --home --order RGB         # 집 책상 (높이 0 + 검출기 집 카메라 값)
     python -m mission.mission1_tower --order RGB                # 대회장 (판 윗면 = z 0)
     --order 를 빼면 실행 뒤에 입력. Space = 시작, q = 정지
 
@@ -93,13 +93,24 @@ class Tower(Moves):
         return f"성공 ({how})"
 
 
+def skip_reason(c, color: Color, skipped) -> str | None:
+    """이 블록을 이번 층에 쓰지 않는 이유 (영어: 카메라 창에 한글이 안 나와서). 쓸 수 있으면 None."""
+    p = c.pose
+    if c.color != color:
+        return "other colour"
+    if not any(s.contains(p.x_mm, p.y_mm) for s in MISSION_A_ZONE1):
+        return "tower zone 60-120deg" if 60 <= p.bearing_deg <= 120 else "out of zone 1"
+    if "partial" in c.flags:
+        return "hidden (partial)"
+    if c.score < MIN_SCORE:
+        return f"low score {c.score:.2f}"
+    if any(math.hypot(p.x_mm - sx, p.y_mm - sy) < CUBE_SIZE_MM for sx, sy in skipped):
+        return "failed here before"
+    return None
+
+
 def choose(scene, color: Color, skipped):
-    def ok(c):
-        p = c.pose
-        return (c.color == color and any(s.contains(p.x_mm, p.y_mm) for s in MISSION_A_ZONE1)
-                and "partial" not in c.flags and c.score >= MIN_SCORE
-                and not any(math.hypot(p.x_mm - sx, p.y_mm - sy) < CUBE_SIZE_MM for sx, sy in skipped))
-    cands = [c for c in scene.cubes if ok(c)]
+    cands = [c for c in scene.cubes if skip_reason(c, color, skipped) is None]
     return min(cands, key=lambda c: c.pose.r_mm) if cands else None
 
 
@@ -110,6 +121,8 @@ def main():
     ap.add_argument("--seed", type=int, default=None, help="--dry-run 배치 번호")
     ap.add_argument("--speed", type=float, default=15.0, help="관절 최대 속도 (도/초, 기본 15)")
     ap.add_argument("--base-z", type=float, default=-17.5, help="판 윗면(z=0) 기준 베이스 바닥 높이. 집 책상 0")
+    ap.add_argument("--home", action="store_true",
+                    help="집 책상: --base-z 0 + 검출기 집 카메라 값(make_pairs_home.HOME_OVERRIDES)")
     ap.add_argument("--camera", type=int, default=1)
     ap.add_argument("--port")
     args = ap.parse_args()
@@ -120,7 +133,10 @@ def main():
     except ValueError as e:
         sys.exit(str(e))
 
+    if args.home:
+        args.base_z = 0.0   # 집: 판이 없어 블록과 로봇 바닥이 같은 높이
     ik.BASE_BOTTOM_Z = args.base_z
+    print(f"베이스 바닥 z = {args.base_z} ({'집 책상' if args.base_z == 0 else '대회장: 판 윗면 = z 0'})")
     limits = ik.Limits.from_calibration()
 
     # 수직 자세로 몇 층까지 되는지 미리 계산
@@ -152,8 +168,20 @@ def main():
         except (FileNotFoundError, ValueError) as e:
             sys.exit(str(e))
         cam = Camera(args.camera, *p2w.image_size)
-        source = make_detector(cam)[0]
+        # --home: 검출기도 집 카메라 값 (make_pairs_home.HOME_OVERRIDES — 좌표쌍을 찍을 때와 같은 설정)
+        from mission.make_pairs_home import HOME_OVERRIDES
+        source = make_detector(cam, HOME_OVERRIDES if args.home else None)[0]
         print(f"좌표쌍: {p2w.name}")
+
+    view = None
+    if cam is not None:   # 실시간 카메라 창 (표시만 함)
+        from mission.live_view import LiveView
+        view = LiveView(cam, "mission 1")
+        view.start()
+
+    def show(scene=None, marks=None, target=None, status=None):
+        if view is not None:
+            view.update(scene, marks, target, status)
 
     arm = cal = None
     if not args.dry_run:
@@ -194,10 +222,20 @@ def main():
             placed = False
             for attempt in range(PICK_TRIES):
                 check()
+                show(status=f"level {level}: looking for {color.value}")
                 scene = localize(source.get_scene(), p2w)
                 cube = choose(scene, color, skipped)
+                marks = {id(c): skip_reason(c, color, skipped) for c in scene.cubes}
+                show(scene, marks, cube, f"level {level}: " + (f"picking {color.value}" if cube else
+                                                               f"no usable {color.value} block"))
                 if cube is None:
-                    print(f"[{level}층] {color.value} 블록을 구역 1에서 찾지 못함 → 중단")
+                    print(f"[{level}층] {color.value} 블록을 구역 1에서 찾지 못함 → 중단. 카메라가 본 블록:")
+                    for c in scene.cubes:
+                        p = c.pose
+                        print(f"     {c.color.value:7} ({p.x_mm:6.0f}, {p.y_mm:6.0f})  {p.bearing_deg:4.0f}°  "
+                              f"r{p.r_mm:4.0f}  → {marks[id(c)]}")
+                    if not scene.cubes:
+                        print("     (없음)")
                     break
                 p = cube.pose
                 yaw = p.yaw_deg or 0.0
@@ -234,6 +272,8 @@ def main():
             arm.hold_here()
             arm.close()
             print("현재 자세에서 멈춤 (토크 유지). ⚠️ 끄려면 팔을 받치고: python go_zero.py --release")
+        if view is not None:
+            view.stop()
         if cam is not None:
             cam.release()
 

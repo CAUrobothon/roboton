@@ -14,7 +14,7 @@
 
 실행 (roboton 폴더에서):
     python -m mission.mission2_basket --dry-run --seed 1     # 로봇·카메라 없이 가짜 배치로 계획과 예상 시간
-    python -m mission.mission2_basket --base-z 0             # 집 책상
+    python -m mission.mission2_basket --home                 # 집 책상 (높이 0 + 검출기 집 카메라 값)
     python -m mission.mission2_basket                        # 대회장 (판 윗면 = z 0)
     Space = 시작, q = 정지
 
@@ -73,13 +73,18 @@ def main():
     ap.add_argument("--seed", type=int, default=None, help="--dry-run 배치 번호 (같은 색 중 무작위 선택에도 사용)")
     ap.add_argument("--speed", type=float, default=20.0, help="관절 최대 속도 (도/초, 기본 20). 15면 3분을 넘을 수 있음")
     ap.add_argument("--base-z", type=float, default=-17.5, help="판 윗면(z=0) 기준 베이스 바닥 높이. 집 책상 0")
+    ap.add_argument("--home", action="store_true",
+                    help="집 책상: --base-z 0 + 검출기 집 카메라 값(make_pairs_home.HOME_OVERRIDES)")
     ap.add_argument("--camera", type=int, default=1)
     ap.add_argument("--port")
     args = ap.parse_args()
     if not 0 < args.speed <= 40:
         sys.exit("--speed 는 0보다 크고 40 이하로 지정하세요.")
 
+    if args.home:
+        args.base_z = 0.0   # 집: 판이 없어 블록과 로봇 바닥이 같은 높이
     ik.BASE_BOTTOM_Z = args.base_z
+    print(f"베이스 바닥 z = {args.base_z} ({'집 책상' if args.base_z == 0 else '대회장: 판 윗면 = z 0'})")
     limits = ik.Limits.from_calibration()
     rng = random.Random(args.seed)
     drop_tip = DROP_BOTTOM_Z + mb.GRASP_Z
@@ -105,7 +110,9 @@ def main():
         except (FileNotFoundError, ValueError) as e:
             sys.exit(str(e))
         cam = Camera(args.camera, *p2w.image_size)
-        source = make_detector(cam)[0]
+        # --home: 검출기도 집 카메라 값 (make_pairs_home.HOME_OVERRIDES — 좌표쌍을 찍을 때와 같은 설정)
+        from mission.make_pairs_home import HOME_OVERRIDES
+        source = make_detector(cam, HOME_OVERRIDES if args.home else None)[0]
         print(f"좌표쌍: {p2w.name}")
 
     arm = cal = None
