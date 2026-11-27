@@ -15,3 +15,6 @@ captures/
 .idea/
 .DS_Store
 Thumbs.db
+
+
+/mission/calibration_for_mission/*
