@@ -299,13 +299,16 @@ def _solve_roll(q: dict, yaw_deg: float) -> float:
 SIDE_CENTER_BACK_MM = 12.5 - 5.0   # 블록 중심이 집게 끝보다 집게 방향 반대로 7.5mm (수직 집기: 집게 끝 = 바닥 위 5mm)
 
 
-def _ik_once_side(x: float, y: float, z: float, roll_deg: float, elbow_up: bool = True) -> dict:
-    """_ik_once 와 같은 계산인데 2+3+4번 합 = 0° (집게 수평, 바깥쪽). 손목 회전은 roll_deg 그대로."""
+def _ik_once_side(x: float, y: float, z: float, roll_deg: float, elbow_up: bool = True,
+                  alpha_deg: float = 0.0) -> dict:
+    """_ik_once 와 같은 계산인데 2+3+4번 합 = alpha (0° = 집게 수평 바깥쪽, 90° = 수직 아래). 손목 회전은 roll_deg 그대로."""
     p = world_to_robot(x, y, z)
     pan = -math.degrees(math.atan2(p[1], p[0]))
     r = math.hypot(p[0], p[1])
     gx, gz = PC["G"]
-    wx, wz = r - gx, p[2] - gz          # 손목점 = TCP - G (0° 자세 그대로, 회전 없음)
+    a = math.radians(alpha_deg)          # 손목점 = TCP - (G 를 시계방향 alpha 만큼 돌린 것)
+    wx = r - (gx * math.cos(a) + gz * math.sin(a))
+    wz = p[2] - (-gx * math.sin(a) + gz * math.cos(a))
     sx, sz = PC["S"]
     dx, dz = wx - sx, wz - sz
     d = math.hypot(dx, dz)
@@ -320,22 +323,23 @@ def _ik_once_side(x: float, y: float, z: float, roll_deg: float, elbow_up: bool 
     wrap = lambda a: (a + 180.0) % 360.0 - 180.0   # 같은 각도를 -180~180°로 (예: +284° = -76°)
     q2 = wrap(PC["A1"] - a_up)
     q3 = wrap((PC["A2"] - a_fo) - q2)
-    q4 = wrap(0.0 - q2 - q3)
+    q4 = wrap(alpha_deg - q2 - q3)
     q = _to_motor({"shoulder_pan": pan, "shoulder_lift": q2, "elbow_flex": q3, "wrist_flex": q4, "wrist_roll": 0.0})
     q["wrist_roll"] = roll_deg
     return q
 
 
 def ik_side(x: float, y: float, z: float, roll_deg: float, limits: Limits | None = None,
-            tol_mm: float = 0.01) -> dict:
-    """집게를 수평(회전축에서 바깥쪽)으로 두고 TCP를 (x, y, z)에. 팔꿈치 위 해가 안 되면 아래 해도 본다."""
+            tol_mm: float = 0.01, alpha_deg: float = 0.0) -> dict:
+    """집게를 수평(회전축에서 바깥쪽)으로 두고 TCP를 (x, y, z)에. 팔꿈치 위 해가 안 되면 아래 해도 본다.
+    alpha_deg: 집게 기울기 (0 = 수평, 90 = 수직 아래). 눕히는 도중의 중간 자세용."""
     target = np.array([x, y, z], dtype=float)
     last = None
     for elbow_up in (True, False):
         aim = target.copy()
         try:
             for _ in range(10):
-                q = _ik_once_side(*aim, roll_deg, elbow_up)
+                q = _ik_once_side(*aim, roll_deg, elbow_up, alpha_deg)
                 err = fk(q)["tcp"] - target
                 if np.linalg.norm(err) < tol_mm:
                     break
@@ -364,19 +368,20 @@ def side_roll(x: float, y: float, z: float) -> float:
     return best
 
 
-def ik_side_grasp(x: float, y: float, z: float, roll_deg: float, limits: Limits | None = None) -> dict:
-    """(x, y, z) = 들고 있는 블록의 중심. 수평 자세에서 블록 중심이 그 점에 오도록 TCP를 맞춘다.
+def ik_side_grasp(x: float, y: float, z: float, roll_deg: float, limits: Limits | None = None,
+                  alpha_deg: float = 0.0) -> dict:
+    """(x, y, z) = 들고 있는 블록의 중심. 수평 자세(alpha_deg 기울기)에서 블록 중심이 그 점에 오도록 TCP를 맞춘다.
     블록 중심 = TCP + GRASP_OFFSET·open_dir - SIDE_CENTER_BACK·pointing (수직으로 집을 때와 같은 관계)."""
     tx, ty, tz = x, y, z
     for _ in range(10):
-        q = ik_side(tx, ty, tz, roll_deg, limits)
+        q = ik_side(tx, ty, tz, roll_deg, limits, alpha_deg=alpha_deg)
         f = fk(q)
         c = f["tcp"] + GRASP_OFFSET_MM * f["open_dir"] - SIDE_CENTER_BACK_MM * f["pointing"]
         e = np.array([x, y, z]) - c
         if np.linalg.norm(e) < 0.05:
             return q
         tx, ty, tz = tx + e[0], ty + e[1], tz + e[2]
-    return ik_side(tx, ty, tz, roll_deg, limits)
+    return ik_side(tx, ty, tz, roll_deg, limits, alpha_deg=alpha_deg)
 
 
 # ── 자체 검증 ───────────────────────────────────────────────────────────────────

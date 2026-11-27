@@ -18,7 +18,10 @@
     home            ← 시작 자세로 돌아가기
     side 0 235 100  ← 집게를 회전축에서 바깥쪽으로 수평으로 뻗은 자세 (집게 끝 = 좌표). 빈 손 시험용.
                        가는 길 전체를 미리 검사해서 너무 낮아지면 거부.
-                       실측 보정: --side-pitch 10 (집게 끝 위로), --side-roll -6 (비틀림) — side 명령에만 적용
+                       실측 보정: --side-pitch 10 (집게 끝 위로), --side-roll -6 (비틀림) — side·sideplace 에만 적용
+    sideplace 0 240 3 ← (블록을 수직으로 쥔 상태에서) 탑 (0, 240)의 3층에 수평 자세로 놓기:
+                       탑 옆 30°에서 눕힘 → 반경 따라 탑 위로 → 아래층+2mm까지 내려가 놓기 → 옆 6mm·위 30mm 빼기
+                       → 다시 30° 옆으로 비켜 멈춤. 시작 전에 경로 전체 검사 (책상·탑에 닿으면 거부)
 
 블록 잡기 테스트:
     python move_to.py --base-z 0 --min-z 3
@@ -76,6 +79,113 @@ def check_heights(q: dict):
     if low:
         raise ik.Unreachable("관절이 너무 낮음: " + ", ".join(f"{n} z={z:.1f}" for n, z in low.items()))
     return pts
+
+
+# ── 수평으로 탑에 놓기 (sideplace) ─────────────────────────────────────────────────
+SIDE_TILT_DEG = 30.0       # 탑과 같은 반경에서 이만큼 옆으로 비킨 곳에서 눕힌다 (탑을 스치지 않게)
+SIDE_LIFT_CLEAR = 15.0     # 눕히고 돌아갈 때 블록 바닥이 탑 꼭대기보다 이만큼 위
+SIDE_SLOW_FROM = 5.0       # 놓을 높이보다 이만큼 위부터 1mm씩
+SIDE_RELEASE_GAP = 2.0     # 블록 바닥이 아래층 윗면 + 이만큼일 때 놓기
+SIDE_RETREAT_MM = 6.0      # 놓은 뒤 그리퍼가 열리는 반대쪽(옆)으로
+SIDE_RETREAT_UP = 30.0     # 그다음 위로 (집게 끝이 방금 놓은 블록 윗면보다 약 10mm 위가 되게 → 옆으로 돌아 나갈 때 안 침)
+BLOCK_HALF_DIAG = 17.7     # 블록이 비스듬할 때 중심에서 가장 먼 모서리까지 (안전하게 계산)
+
+
+def plan_side_place(tx, ty, level, limits, side_pitch, side_roll, now_deg):
+    """수평으로 탑 (tx, ty)의 level 층에 놓는 자세 목록과 검사 결과. 움직이지 않음 (계산만).
+    반환 [(이름, 보낼 각도, 모델 각도, 느리게?), ...]. 보낼 각도 = 모델 각도 + 처짐·비틀림 보정.
+    모델 각도(보정 전)는 실제로 팔이 가는 모양이라 거리 검사에 쓴다. 안 되면 ik.Unreachable."""
+    import math
+    r_t, a_t = math.hypot(tx, ty), math.degrees(math.atan2(ty, tx))
+    top = 25.0 * (level - 1)                                # 아래층 윗면 (탑 꼭대기)
+    release_c = top + 12.5 + SIDE_RELEASE_GAP              # 놓을 때 블록 중심 높이
+    lift_c = top + 12.5 + SIDE_LIFT_CLEAR                  # 눕히고 돌아갈 때 블록 중심 높이
+    roll = ik.side_roll(tx, ty, release_c)
+
+    def side_q(cx, cy, cz):
+        qm = ik.ik_side_grasp(cx, cy, cz, roll, limits)
+        qs = {**qm, "wrist_flex": qm["wrist_flex"] - side_pitch, "wrist_roll": qm["wrist_roll"] + side_roll}
+        limits.check(qs)
+        return qs, qm
+
+    def at(angle, cz):
+        return side_q(r_t * math.cos(math.radians(angle)), r_t * math.sin(math.radians(angle)), cz)
+
+    def try_side(sign):
+        steps = []
+        a_tilt = a_t + sign * SIDE_TILT_DEG
+        # 1 눕히기: 블록 중심을 지금 자리 → 눕힐 자리로 직선으로 옮기면서 집게를 90° → 0° 로 15°씩 눕힘
+        #   (한 번에 관절을 움직이면 블록이 크게 휘둘러져 책상·탑 쪽으로 내려감). 보정도 조금씩 늘림
+        f0 = ik.fk(now_deg)
+        c0 = f0["tcp"] + ik.GRASP_OFFSET_MM * f0["open_dir"] - ik.SIDE_CENTER_BACK_MM * f0["pointing"]
+        c1 = (r_t * math.cos(math.radians(a_tilt)), r_t * math.sin(math.radians(a_tilt)), lift_c)
+        r0 = now_deg["wrist_roll"]
+        n_tilt = 6
+        for k in range(1, n_tilt + 1):
+            t = k / n_tilt
+            cx, cy, cz = (c0[i] + (c1[i] - c0[i]) * t for i in range(3))
+            qm = ik.ik_side_grasp(cx, cy, cz, r0 + (roll - r0) * t, limits, alpha_deg=90.0 * (1 - t))
+            qs = {**qm, "wrist_flex": qm["wrist_flex"] - side_pitch * t, "wrist_roll": qm["wrist_roll"] + side_roll * t}
+            limits.check(qs)
+            steps.append((f"1 눕히기 {90 * (1 - t):.0f}°", qs, qm, False))
+        n = int(SIDE_TILT_DEG // 5)
+        for i in range(1, n + 1):
+            steps.append((f"2 탑 쪽으로 {a_tilt - sign * 5 * i:.0f}°", *at(a_tilt - sign * 5 * i, lift_c), False))
+        for cz in [c for c in (top + 12.5 + SIDE_LIFT_CLEAR - 5 * k for k in range(1, 10)) if c > release_c + SIDE_SLOW_FROM]:
+            steps.append((f"3 내려가기 {cz:.0f}", *side_q(tx, ty, cz), False))
+        cz = release_c + SIDE_SLOW_FROM
+        while cz > release_c + 1e-6:
+            cz = max(release_c, cz - 1.0)
+            steps.append((f"3 천천히 {cz:.1f}", *side_q(tx, ty, cz), True))
+        f = ik.fk(steps[-1][2])
+        od = f["open_dir"]
+        rx, ry, rz = f["tcp"][0] - SIDE_RETREAT_MM * od[0], f["tcp"][1] - SIDE_RETREAT_MM * od[1], f["tcp"][2]
+        for name, z in (("5 옆으로 빼기", rz), ("5 위로", rz + SIDE_RETREAT_UP)):
+            qm = ik.ik_side(rx, ry, z, roll, limits)
+            qs = {**qm, "wrist_flex": qm["wrist_flex"] - side_pitch, "wrist_roll": qm["wrist_roll"] + side_roll}
+            limits.check(qs)
+            steps.append((name, qs, qm, True))
+        back_c = release_c + SIDE_RETREAT_UP
+        for i in range(1, n + 1):
+            steps.append((f"6 비키기 {a_t + sign * 5 * i:.0f}°", *at(a_t + sign * 5 * i, back_c), False))
+        return steps
+
+    last = None
+    for sign in (1, -1):        # 반시계 쪽에서 눕혀 보고, 안 되면 시계 쪽
+        try:
+            steps = try_side(sign)
+        except ik.Unreachable as e:
+            last = e
+            continue
+        # 경로 검사 (보정 전 모델 각도로): 지금 자세 → 단계들
+        prev = {n: now_deg[n] for n in ik.JOINTS}
+        problems = []
+        for name, _, qm, _slow in steps:
+            for s in range(1, 21):
+                q = {n: prev[n] + (qm[n] - prev[n]) * s / 20 for n in ik.JOINTS}
+                f = ik.fk(q)
+                c = f["tcp"] + ik.GRASP_OFFSET_MM * f["open_dir"] - ik.SIDE_CENTER_BACK_MM * f["pointing"]
+                low = c[2] - BLOCK_HALF_DIAG
+                holding = not name.startswith(("5", "6"))
+                if holding and low < 5.0:
+                    problems.append(f"{name}: 든 블록이 책상에 너무 가까움 ({low:.0f}mm)")
+                    break
+                near = math.hypot(c[0] - tx, c[1] - ty) < 40.0
+                if holding and near and not name.startswith("3") and low < top + 3.0:
+                    problems.append(f"{name}: 탑 근처에서 블록이 탑 꼭대기보다 낮음 ({low - top:+.0f}mm)")
+                    break
+                pts = ik.joint_points(q)
+                jl = min(p[2] for n, p in pts.items() if n not in ("tcp", "shoulder_pan"))
+                if jl < MIN_JOINT_Z:
+                    problems.append(f"{name}: 관절이 너무 낮음 ({jl:.0f}mm)")
+                    break
+            prev = qm
+        if problems:
+            last = ik.Unreachable("; ".join(problems[:3]))
+            continue
+        return steps, {"top": top, "release_c": release_c, "lift_c": lift_c, "roll": roll,
+                       "tilt_side": "반시계" if sign > 0 else "시계"}
+    raise last
 
 
 def main():
@@ -139,7 +249,7 @@ def main():
         holding = False
 
         while True:
-            text = input("\n목표 (x y z [yaw] / grab x y z [yaw] / side x y z / open [값] / close [값] / home / q): ").strip().lower()
+            text = input("\n목표 (x y z [yaw] / grab x y z [yaw] / side x y z / sideplace x y 층 / open [값] / close [값] / home / q): ").strip().lower()
             if text == "q":
                 break
             if text == "home":
@@ -147,6 +257,46 @@ def main():
                 arm.move_together(start)
                 continue
             word = text.split()[0] if text else ""
+            if word == "sideplace":  # sideplace x y 층: 들고 있는 블록을 수평 자세로 탑 (x, y)의 그 층에 놓기
+                try:
+                    parts = text.split()
+                    if len(parts) != 4:
+                        raise ValueError("예: sideplace 0 240 3   (탑 중심 x y, 놓을 층)")
+                    tx, ty, level = float(parts[1]), float(parts[2]), int(parts[3])
+                    if level < 3:
+                        raise ValueError("수평 놓기는 3층부터 (1~2층은 수직으로)")
+                    if arm.gripper_value() <= GRASP_MISS_BELOW:
+                        raise ValueError(f"블록을 쥐고 있지 않음 (그리퍼 {arm.gripper_value():.1f}). 먼저 블록을 끼우고 close")
+                    now_deg = {n: to_deg(arm.present(n), cal[n]) for n in names}
+                    steps, info = plan_side_place(tx, ty, level, limits, args.side_pitch, args.side_roll, now_deg)
+                except (ValueError, ik.Unreachable) as e:
+                    print(f"  ✗ {e}")
+                    continue
+                print(f"  수평 놓기: 탑 ({tx:.1f}, {ty:.1f}) {level}층 — 아래층 윗면 {info['top']:.0f}mm, "
+                      f"놓을 때 블록 바닥 {info['top'] + SIDE_RELEASE_GAP:.0f}mm, {info['tilt_side']} 쪽 {SIDE_TILT_DEG:.0f}°에서 눕힘")
+                print(f"  보정: 4번 -{args.side_pitch:.1f}°, 5번 {args.side_roll:+.1f}° | 단계 {len(steps)}개, 경로 검사 통과")
+                for name, qs, _, _ in steps[:1] + steps[-1:]:
+                    print(f"    {name:<16} " + ", ".join(f"{n.split('_')[0][:5]}{n.split('_')[1][:4]} {v:+.0f}°"
+                                                     for n, v in qs.items()))
+                if input("  ⚠️ 탑 주변을 비우고 손을 근처에. Enter=시작 (Ctrl+C=즉시 정지), 다른 키=취소: ").strip():
+                    continue
+                normal_speed = arm.speed
+                released = False
+                try:
+                    for name, qs, _, slow in steps:
+                        if name.startswith("5") and not released:   # 놓기 (내려가기 끝난 뒤, 빼기 전에)
+                            set_gripper(arm, GRIPPER_OPEN)
+                            released = True
+                            print("  4 놓기: 그리퍼 열림")
+                        arm.speed = min(normal_speed, 10.0) if slow else normal_speed
+                        arm.move_together({n: arm.deg_to_raw(n, qs[n]) for n in names}, settle=0.1 if slow else 0.0,
+                                          correct=False)
+                        print(f"  {name}")
+                finally:
+                    arm.speed = normal_speed
+                holding = False
+                print("  끝. 블록이 탑 위에 반듯하게 놓였는지 보세요. 그다음 home 을 입력하면 시작 자세로 돌아갑니다.")
+                continue
             if word == "side":  # side x y z: 집게를 회전축에서 바깥쪽 수평으로 (빈 손 시험용)
                 try:
                     x, y, z, _ = parse_target(text[4:], args.frame)
