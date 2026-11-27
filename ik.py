@@ -26,6 +26,9 @@ import numpy as np
 # ── 설치 조건 (대회장/집에 따라 바꿀 값) ─────────────────────────────────────────
 BASE_BOTTOM_Z = -17.5   # 대회 좌표계에서 로봇 베이스 바닥의 z [mm]. 판 없이 책상에서 연습하면 0.0
 LIMIT_MARGIN_DEG = 3.0  # 캘리브레이션 한계에서 이만큼 안쪽까지만 사용 (팀원 "권장 범위"와 같음)
+# 1번(shoulder_pan)은 ±100°를 넘지 않는다: 로봇 옆에 팔 고정 막대가 있어서 +110°에서 부딪힐 뻔함 (2026-11-28).
+# go_zero.Arm 에도 같은 제한이 있다 (모터 명령 단계에서 한 번 더 막음)
+PAN_LIMIT_DEG = 100.0
 CAL_FILE = Path(__file__).resolve().parent / "calibration" / "roboton_follower.json"
 MAX_RES = 4095
 
@@ -182,6 +185,8 @@ class Limits:
         for name in JOINTS:
             half = (cal[name]["range_max"] - cal[name]["range_min"]) / 2 * 360 / MAX_RES
             lo[name], hi[name] = -half + margin, half - margin
+            if name == "shoulder_pan":
+                lo[name], hi[name] = max(lo[name], -PAN_LIMIT_DEG), min(hi[name], PAN_LIMIT_DEG)
         return cls(lo, hi)
 
     def check(self, q: dict):

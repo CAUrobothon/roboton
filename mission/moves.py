@@ -1,7 +1,7 @@
-"""미션 1 · 2 공통 동작: 사진 자세, 블록 위로 가기, 블록 집기.
+"""미션 1 · 2 공통 동작: 기본 자세, 블록 위로 가기, 블록 집기.
 
-사진 자세 = 접은 자세에서 1번만 +110° (make_pairs.PHOTO_DEG) → 집게가 경기장 밖이라 카메라를 가리지 않음.
-오갈 때는 "1번만 먼저 돌리고 → 팔 접기/펴기"로 나눠서, 집게가 낮을 때 블록을 스치지 않게 한다.
+기본 자세 = 사용자가 정한 접은 자세 그대로 (make_pairs.PHOTO_DEG). 그 자세로 바로 돌아가고, 바로 나간다.
+⚠️ 1번을 크게 돌리는 자세·경로를 넣지 말 것: 로봇 옆에 팔 고정 막대가 있다.
 arm=None 이면 dry-run (모터 없이 계산만).
 """
 
@@ -25,22 +25,16 @@ class Moves:
         self.m.q = {n: to_deg(self.arm.present(n), self.cal[n]) for n in ik.JOINTS}
 
     def go_photo(self):
-        """지금 높이 그대로 1번만 돌린 뒤 → 팔 접기. 그리퍼는 벌림."""
+        """기본 자세(PHOTO_DEG)로 바로 돌아가기. 그리퍼는 벌림."""
         if self.arm is None:
             self.m._send(dict(PHOTO_DEG))
             return
         raw = {n: self.arm.deg_to_raw(n, PHOTO_DEG[n]) for n in ik.JOINTS}
-        self.arm.move_together({"shoulder_pan": raw["shoulder_pan"]}, self.check, settle=0.0, correct=False)
         self.arm.move_together({**raw, "gripper": self.arm.gripper_to_raw(mb.GRIPPER_OPEN)}, self.check)
         self._sync_q()
 
     def go_above(self, x, y, z, yaw):
-        """사진 자세에서: 1번은 그대로 둔 채 팔을 편 뒤 → 1번을 돌려 (x, y) 위로. 그리퍼는 벌림."""
-        if self.arm is not None:
-            q = ik.ik_grasp(x, y, z, yaw, self.limits)
-            unfold = {n: self.arm.deg_to_raw(n, q[n]) for n in ik.JOINTS if n != "shoulder_pan"}
-            self.arm.move_together({**unfold, "gripper": self.arm.gripper_to_raw(mb.GRIPPER_OPEN)}, self.check,
-                                   settle=0.0, correct=False)
+        """기본 자세에서 (x, y) 위로 바로 가기. 그리퍼는 벌림."""
         self.m.pose(x, y, z, yaw, gripper=mb.GRIPPER_OPEN)
 
     def carry(self, x, y, z, yaw, label="", gripper=None):

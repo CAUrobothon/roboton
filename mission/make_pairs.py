@@ -8,8 +8,8 @@
     2. 로봇이 그 자리 위 공중으로 가서 그리퍼를 벌림
     3. 사람이 블록을 끼우고 Enter → 그리퍼 닫기 (물렸는지 확인)
     4. 수직으로 내려가 판 바로 위(블록 바닥 2mm)에서 놓고 위로 빠짐
-    5. 사진 자세(접은 자세에서 1번만 +110° → 경기장 밖)로 가서 멈춘 뒤 0.5초 기다림
-       (1번을 먼저 돌리고 팔을 접음 → 방금 놓은 블록을 스치지 않게)
+    5. 기본 자세(사용자가 정한 접은 자세, PHOTO_DEG)로 돌아가 멈춘 뒤 0.5초 기다림
+       ⚠️ 기본 자세의 집게 끝은 정면 (-17, 127) 근처로 낮게 내려온다 → 그 근처 좌표는 피할 것
     6. 비전 팀원 검출기(Bridge, 배치 16)가 블록 윗면 중심을 찾음: 6장이 모두 1픽셀 안에서 같아야 통과
     7. 카메라 창에서 확인: Enter = 저장 / r = 다시 보기 / s = 이 점 버리기
     8. 블록을 집어 와서 다음 점
@@ -57,10 +57,9 @@ PRESETS = [
     ("P10", -36.5, 206.8, False), ("P11", -148.5, 148.5, False), ("P12", -206.8, 36.5, False),
     ("P13", 113.1, 113.1, True), ("P14", -27.8, 157.6, True), ("P15", -157.6, 27.8, True),
 ]
-# 사진 자세: 접은 자세에서 1번만 +110° → 집게 끝 ≈ (120, -43), 경기장(y > 0) 밖이라 블록을 가리지 않음.
-# 오갈 때는 "1번만 먼저 돌리고 → 팔 접기/펴기"로 나눠서, 집게가 낮을 때 방금 놓은 블록에서 56mm 이상 떨어지게 함
-# (한 번에 보간하면 P1 (108, 19) 옆을 대회장 판 위 7mm로 지나감)
-PHOTO_DEG = {"shoulder_pan": 110.0, "shoulder_lift": -108.70, "elbow_flex": 87.56,
+# 기본 자세 (사진 찍을 때 돌아오는 자세) = 사용자가 정한 접은 자세 그대로 (2026-11-28 실측 각도).
+# ⚠️ 다른 자세로 바꾸지 말 것: 로봇 옆에 팔 고정 막대가 있어서, 1번을 크게 돌리면 막대에 부딪힌다.
+PHOTO_DEG = {"shoulder_pan": -7.47, "shoulder_lift": -108.70, "elbow_flex": 87.56,
              "wrist_flex": 86.81, "wrist_roll": -21.49}
 YAW = 0.0
 RELEASE_GAP = 2.0       # 블록 바닥이 판 위 이만큼일 때 놓기 (손으로 깊게 끼워도 판을 누르지 않게)
@@ -187,28 +186,21 @@ def main():
     next_preset = 0
     typed = 0
 
-    pan_raw = photo_raw["shoulder_pan"]
-
     def go_photo():
-        """지금 높이 그대로 1번만 사진 자세 쪽으로 돌린 뒤 → 팔 접기."""
-        arm.move_together({"shoulder_pan": pan_raw}, check, settle=0.0, correct=False)
+        """기본 자세(PHOTO_DEG)로 바로 돌아가기. 그리퍼는 벌림."""
         arm.move_together({**photo_raw, "gripper": arm.gripper_to_raw(mb.GRIPPER_OPEN)}, check)
         m.q = {n: to_deg(arm.present(n), cal[n]) for n in ik.JOINTS}
 
     def go_above(x, y, tz):
-        """사진 자세에서: 1번은 그대로 둔 채 팔을 목표 자세로 편 뒤 → 1번을 돌려 목표 위로. 그리퍼는 벌림."""
-        q = ik.ik_grasp(x, y, tz, YAW, limits)
-        unfold = {n: arm.deg_to_raw(n, q[n]) for n in ik.JOINTS if n != "shoulder_pan"}
-        arm.move_together({**unfold, "gripper": arm.gripper_to_raw(mb.GRIPPER_OPEN)}, check, settle=0.0,
-                          correct=False)
-        m.pose(x, y, tz, YAW)
+        """기본 자세에서 목표 자리 위로 바로 가기. 그리퍼는 벌림."""
+        m.pose(x, y, tz, YAW, gripper=mb.GRIPPER_OPEN)
 
     try:
         arm.check_status()
         arm.hold_all()
         m.q = {n: to_deg(arm.present(n), cal[n]) for n in ik.JOINTS}
         print(f"\n베이스 바닥 z={args.base_z}, 속도 {args.speed}°/s, 관절 보정 {ik.JOINT_OFFSET_DEG}")
-        input("⚠️ 팔 주변을 비우세요. Enter → 사진 자세로 이동 (집게가 경기장 오른쪽 밖으로)...")
+        input("⚠️ 팔 주변을 비우세요. Enter → 기본 자세(접은 자세)로 이동...")
         go_photo()
 
         while True:

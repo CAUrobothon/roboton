@@ -45,6 +45,9 @@ CORRECT_ITERS = 6
 CORRECT_WAIT_S = 0.06    # 멈춤 확인 간격
 CORRECT_GAIN = 0.8       # 오차의 80%만 더해 조금씩 다가감 (지나침 방지)
 FOLLOW_LIMIT_DEG = 8.0  # 목표보다 이만큼 뒤처지면 어딘가 걸린 것으로 보고 멈춤
+# 1번(shoulder_pan)은 ±100°를 넘지 않는다: 로봇 옆에 팔 고정 막대가 있어서 +110°에서 부딪힐 뻔함 (2026-11-28).
+# ik.PAN_LIMIT_DEG 와 같은 값. 어떤 프로그램이든 모터에 이 밖의 각도를 보내지 않는다
+PAN_LIMIT_DEG = 100.0
 
 
 class StuckError(RuntimeError):
@@ -98,6 +101,10 @@ class Arm:
 
     def goal(self, name: str, raw: float):
         cal = self.cal[name]
+        if name == "shoulder_pan":  # ±100° 밖으로 절대 안 나감 (팔 고정 막대)
+            lim = PAN_LIMIT_DEG * MAX_RES / 360
+            mid = (cal["range_min"] + cal["range_max"]) / 2
+            raw = min(max(raw, mid - lim), mid + lim)
         raw = int(round(min(max(raw, cal["range_min"]), cal["range_max"])))  # 범위 밖으로 절대 안 나감
         # 그리퍼는 블록을 꽉 쥐면 과부하 플래그가 켜지는 게 정상 → 플래그를 무시하고 계속 명령
         write(self.packet, self.port, self.ids[name], ADDR_GOAL_POS, raw, 2, ignore_status=(name == "gripper"))
@@ -177,6 +184,10 @@ class Arm:
         check: 매 스텝 호출되는 함수 — 예외를 던지면 그 자리에서 멈춘다 (q 키, 시간 초과 등).
         그리퍼는 물체를 잡으면 목표에 못 미치는 게 정상이므로 막힘 감지에서 뺀다.
         """
+        if "shoulder_pan" in targets_raw:  # 1번이 ±100°를 넘는 목표면 아예 출발하지 않음
+            pan = to_deg(targets_raw["shoulder_pan"], self.cal["shoulder_pan"])
+            if abs(pan) > PAN_LIMIT_DEG + 0.5:
+                raise StuckError(f"1번 모터 목표 {pan:+.1f}° — ±{PAN_LIMIT_DEG:.0f}° 제한(팔 고정 막대) 밖이라 움직이지 않음")
         start = {n: self.present(n) for n in targets_raw}
         biggest = max(abs(targets_raw[n] - start[n]) for n in targets_raw)
         step_raw = self.speed * STEP_S * MAX_RES / 360
