@@ -9,8 +9,8 @@
     3. 사람이 블록을 끼우고 Enter → 그리퍼 닫기 (물렸는지 확인)
     4. 수직으로 내려가 집게 끝 15mm부터는 10°/s로 천천히 → 7mm에서 놓기 (그 전에 뒤처짐 1.5°가 걸리면 거기서)
        → 그리퍼가 열리는 반대 방향으로 6mm 비키고 → 수직으로 올라감 (블록 옆면을 긁지 않게)
-    5. 기본 자세(사용자가 정한 접은 자세, PHOTO_DEG)로 돌아가 멈춘 뒤 0.5초 기다림
-       ⚠️ 기본 자세의 집게 끝은 정면 (-17, 127) 근처로 낮게 내려온다 → 그 근처 좌표는 피할 것
+    5. 기본 자세(사용자가 정한 각도, PHOTO_DEG)로 돌아가 멈춘 뒤 0.5초 기다림
+       (집게 끝 ≈ (-8, 161) 높이 약 93~110mm → 그 바로 아래 블록은 카메라에서 가려질 수 있음)
     6. 비전 팀원 검출기(Bridge, 배치 16)가 블록 윗면 중심을 찾음: 6장이 모두 1픽셀 안에서 같아야 통과
     7. 카메라 창에서 확인: Enter = 저장 / r = 다시 보기 / s = 이 점 버리기
     8. 블록을 집어 와서 다음 점
@@ -58,10 +58,12 @@ PRESETS = [
     ("P10", -36.5, 206.8, False), ("P11", -148.5, 148.5, False), ("P12", -206.8, 36.5, False),
     ("P13", 113.1, 113.1, True), ("P14", -27.8, 157.6, True), ("P15", -157.6, 27.8, True),
 ]
-# 기본 자세 (사진 찍을 때 돌아오는 자세) = 사용자가 정한 접은 자세 그대로 (2026-11-28 실측 각도).
+# make_pairs · make_pairs_home 의 기본 자세 (사진 찍을 때 돌아오는 자세) = 사용자가 정한 각도 그대로 (2026-11-28).
+# 집게 끝 ≈ (-8, 161), 판 위 약 93mm(대회장) / 110mm(집) → 놓은 블록에 닿지 않음.
+# 미션 1·2 는 따로 moves.MISSION_HOME_DEG 를 씀.
 # ⚠️ 다른 자세로 바꾸지 말 것: 로봇 옆에 팔 고정 막대가 있어서, 1번을 크게 돌리면 막대에 부딪힌다.
-PHOTO_DEG = {"shoulder_pan": -7.47, "shoulder_lift": -108.70, "elbow_flex": 87.56,
-             "wrist_flex": 86.81, "wrist_roll": -21.49}
+PHOTO_DEG = {"shoulder_pan": -3.52, "shoulder_lift": -95.52, "elbow_flex": 64.62,
+             "wrist_flex": 75.47, "wrist_roll": -9.19}
 YAW = 0.0
 # 놓기: 보통 속도(--speed)로 10mm씩 내려가다 집게 끝 SLOW_FROM_Z(15mm)부터는 SLOW_SPEED_DEG(10°/s)로 1mm씩,
 # 집게 끝이 RELEASE_TIP_Z(판 위 7mm)에 오면 그 자리에서 놓음.
@@ -268,7 +270,7 @@ def main():
             raise Stop("q 키")
 
     m = mb.Mover(arm, limits, args.speed, check)
-    from mission.moves import Moves   # (여기서 import: moves 가 이 파일의 PHOTO_DEG 를 가져다 씀)
+    from mission.moves import Moves
     mv = Moves(m, arm, cal, limits, check)
     photo_raw = {n: arm.deg_to_raw(n, PHOTO_DEG[n]) for n in ik.JOINTS}
     pairs: list[dict] = []

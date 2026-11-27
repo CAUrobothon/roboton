@@ -35,8 +35,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import mission  # noqa: E402,F401
 import ik  # noqa: E402
 import mission_b as mb  # noqa: E402  (검증된 동작 Mover, 그리퍼 값, 키 입력)
-from mission.make_pairs import PHOTO_DEG, make_detector  # noqa: E402
-from mission.moves import Moves  # noqa: E402
+from mission.make_pairs import make_detector  # noqa: E402
+from mission.moves import MISSION_HOME_DEG, Moves  # noqa: E402
 from vision_interface import Color, localize  # noqa: E402
 from vision_interface.rules import BASKET_POINTS, BASKET_RIM_HEIGHT_MM, CUBE_SIZE_MM, MISSION_B_PLACEMENT  # noqa: E402
 
@@ -143,7 +143,7 @@ def main():
             t0[0] = time.monotonic()
             print("시작!")
         else:
-            m.q = dict(PHOTO_DEG)
+            m.q = dict(MISSION_HOME_DEG)
             print("\n[dry-run] 로봇·카메라 없이 계산만 합니다.\n")
 
         while True:

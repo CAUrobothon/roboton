@@ -1,6 +1,6 @@
 """미션 1 · 2 공통 동작: 기본 자세, 블록 위로 가기, 블록 집기.
 
-기본 자세 = 사용자가 정한 접은 자세 그대로 (make_pairs.PHOTO_DEG). 그 자세로 바로 돌아가고, 바로 나간다.
+기본 자세 = 사용자가 정한 접은 자세 그대로 (MISSION_HOME_DEG). 그 자세로 바로 돌아가고, 바로 나간다.
 ⚠️ 1번을 크게 돌리는 자세·경로를 넣지 말 것: 로봇 옆에 팔 고정 막대가 있다.
 arm=None 이면 dry-run (모터 없이 계산만).
 """
@@ -10,7 +10,12 @@ from __future__ import annotations
 import mission  # noqa: F401
 import ik
 import mission_b as mb
-from mission.make_pairs import PHOTO_DEG
+
+# 미션 1·2의 기본 자세 (사진 찍을 때 돌아오는 자세) = 사용자가 처음 정한 접은 자세 (2026-11-28).
+# make_pairs 는 따로 자기 기본 자세(make_pairs.PHOTO_DEG)를 씀.
+# ⚠️ 1번을 크게 돌리는 자세로 바꾸지 말 것: 로봇 옆에 팔 고정 막대가 있다.
+MISSION_HOME_DEG = {"shoulder_pan": -7.47, "shoulder_lift": -108.70, "elbow_flex": 87.56,
+                    "wrist_flex": 86.81, "wrist_roll": -21.49}
 
 SAFE_R = 160.0                       # 블록을 들고 멀리 옮길 때 지나가는 반경 (수직 자세 최대 높이가 가장 높은 곳)
 CARRY_MIN_Z = 25.0 + 5.0 + mb.GRASP_Z  # 든 블록 바닥이 다른 블록(25mm)보다 5mm 위 = 집게 끝 35mm (경고 기준)
@@ -46,11 +51,11 @@ class Moves:
         self.m.q = {n: to_deg(self.arm.present(n), self.cal[n]) for n in ik.JOINTS}
 
     def go_photo(self):
-        """기본 자세(PHOTO_DEG)로 바로 돌아가기. 그리퍼는 벌림."""
+        """기본 자세(MISSION_HOME_DEG)로 바로 돌아가기. 그리퍼는 벌림."""
         if self.arm is None:
-            self.m._send(dict(PHOTO_DEG))
+            self.m._send(dict(MISSION_HOME_DEG))
             return
-        raw = {n: self.arm.deg_to_raw(n, PHOTO_DEG[n]) for n in ik.JOINTS}
+        raw = {n: self.arm.deg_to_raw(n, MISSION_HOME_DEG[n]) for n in ik.JOINTS}
         self.arm.move_together({**raw, "gripper": self.arm.gripper_to_raw(mb.GRIPPER_OPEN)}, self.check)
         self._sync_q()
 
