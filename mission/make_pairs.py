@@ -7,7 +7,7 @@
     1. 좌표 입력 (Enter = 다음 추천 자리)
     2. 로봇이 그 자리 위 공중으로 가서 그리퍼를 벌림
     3. 사람이 블록을 끼우고 Enter → 그리퍼 닫기 (물렸는지 확인)
-    4. 수직으로 내려가다 집게 끝 7mm부터는 1mm씩 느리게 → 뒤처짐 1.5° = 판에 막힘 → 놓기
+    4. 수직으로 내려가 집게 끝 7mm에서 놓기 (그 전에 뒤처짐 1.5°가 걸리면 거기서)
        → 그리퍼가 열리는 반대 방향으로 6mm 비키고 → 수직으로 올라감 (블록 옆면을 긁지 않게)
     5. 기본 자세(사용자가 정한 접은 자세, PHOTO_DEG)로 돌아가 멈춘 뒤 0.5초 기다림
        ⚠️ 기본 자세의 집게 끝은 정면 (-17, 127) 근처로 낮게 내려온다 → 그 근처 좌표는 피할 것
@@ -63,11 +63,10 @@ PRESETS = [
 PHOTO_DEG = {"shoulder_pan": -7.47, "shoulder_lift": -108.70, "elbow_flex": 87.56,
              "wrist_flex": 86.81, "wrist_roll": -21.49}
 YAW = 0.0
-# 놓기: 집게 끝 SLOW_Z(판 위 7mm)까지는 보통 속도, 그 아래는 1mm씩 느리게(moves.SLOW_SPEED 3°/s).
-# 뒤처짐 1.5°(moves.LAG_DEG)가 걸리면 = 블록이 판에 막힘 → 그 자리에서 놓기. 부하 기준은 쓰지 않음.
-# 높이 제한 없음. 계산이 끝없이 내려가지 않게만, 물리적으로 갈 수 없는 판 아래 5mm(SANITY_TIP_Z)에서 멈춤
-SLOW_Z = 7.0
-SANITY_TIP_Z = -5.0
+# 놓기: 보통 속도로 10mm씩 내려가 집게 끝이 RELEASE_TIP_Z(판 위 7mm)에 오면 그 자리에서 놓음.
+# 그 전에 뒤처짐 1.5°(moves.LAG_DEG)가 걸리면(블록이 일찍 닿음) 거기서 놓음. 부하 기준은 쓰지 않음.
+# (2026-11-28 실측: 판에 닿아도 뒤처짐이 0.7° 이하라 뒤처짐만으로는 닿음을 못 잡음 → 높이로 정함)
+RELEASE_TIP_Z = 7.0
 IMAGE_SIZE = (1280, 720)
 FRAMES = 6              # 픽셀 = 사진 6장의 중앙값
 STABLE_PX = 1.0         # 6장이 모두 중앙값에서 이 안이어야 통과 (움직이는 중이면 걸러짐)
@@ -318,8 +317,12 @@ def main():
                 go_photo()
                 continue
 
-            # 4. 내려가서 뒤처짐이 걸리면 놓기 → 그리퍼가 열리는 반대 방향으로 6mm 비키고 수직으로 올라오기
-            _, how = mv.descend_until_contact(x, y, YAW, tz, SANITY_TIP_Z, touch, z_slow=SLOW_Z, use_load=False)
+            # 4. 집게 끝 7mm까지 내려가 놓기 (그 전에 뒤처짐이 걸리면 거기서)
+            #    → 그리퍼가 열리는 반대 방향으로 6mm 비키고 수직으로 올라오기
+            _, how = mv.descend_until_contact(x, y, YAW, tz, RELEASE_TIP_Z, touch, z_slow=RELEASE_TIP_Z,
+                                              use_load=False)
+            if not how.startswith("닿음"):
+                how = f"집게 끝 {RELEASE_TIP_Z:.0f}mm에서 놓음"
             print(f"  놓기: {how}")
             m.gripper(mb.GRIPPER_OPEN)
             mv.retreat_up(tz, YAW)

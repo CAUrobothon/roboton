@@ -89,12 +89,14 @@ class Moves:
                 if slow:
                     log.append(f"{z:.0f}:{jump:.0f}%/{lag:.1f}°" if use_load else f"{z:.0f}:{lag:.1f}°")
                 if (use_load and jump > LOAD_JUMP_PCT) or lag > LAG_DEG:
-                    print(f"    기록 (집게 끝 높이:{'부하변화/' if use_load else ''}뒤처짐) {' '.join(log)}")
+                    if log:
+                        print(f"    기록 (집게 끝 높이:{'부하변화/' if use_load else ''}뒤처짐) {' '.join(log)}")
                     return z, (f"닿음 감지 z={z:.1f} (계산 {touch:.1f})"
                                + (f", 부하 +{jump:.0f}%" if use_load else "") + f", 뒤처짐 {lag:.1f}°")
         finally:
             arm.speed = normal_speed
-        print(f"    기록 (집게 끝 높이:{'부하변화/' if use_load else ''}뒤처짐) {' '.join(log)}")
+        if log:
+            print(f"    기록 (집게 끝 높이:{'부하변화/' if use_load else ''}뒤처짐) {' '.join(log)}")
         return z, f"⚠️ 감지 없이 z={z:.1f}까지 내려와 놓음 (계산 {touch:.1f}) → 기준값 확인 필요"
 
     def retreat_up(self, top_z, yaw, side_mm: float = RETREAT_SIDE_MM):
