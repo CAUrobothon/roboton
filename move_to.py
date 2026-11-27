@@ -18,7 +18,7 @@
     home            ← 시작 자세로 돌아가기
     side 0 235 100  ← 집게를 회전축에서 바깥쪽으로 수평으로 뻗은 자세 (집게 끝 = 좌표). 빈 손 시험용.
                        가는 길 전체를 미리 검사해서 너무 낮아지면 거부.
-                       실측 보정: --side-pitch 13 (집게 끝 위로), --side-roll -6 (비틀림) — side 명령에만 적용
+                       실측 보정: --side-pitch 10 (집게 끝 위로), --side-roll -6 (비틀림) — side 명령에만 적용
 
 블록 잡기 테스트:
     python move_to.py --base-z 0 --min-z 3
@@ -95,10 +95,11 @@ def main():
     parser.add_argument("--pan-offset", type=float, default=None,
                         help=f"1번 회전 0° 보정 [도] 시험용. 생략하면 ik.py 값 ({ik.JOINT_OFFSET_DEG['shoulder_pan']:+.1f}). "
                              "+ = 시계방향으로 돌려 보냄")
-    # 실측 (2026-11-28, side 0 235 100, 빈 손, 폰 수평계): 보정 없이 처짐 10.2° · 비틀림 7.5°
-    # → 10/+7.5 일 때 처짐 2.6° · 비틀림 13.5° → 13/-6 일 때 둘 다 2° 이내
-    parser.add_argument("--side-pitch", type=float, default=13.0,
-                        help="side 명령에서만: 집게 끝을 이만큼 위로 [도] (4번 -값). 실측으로 맞춘 값 13")
+    # 실측 (2026-11-28, side 0 235 100, 폰 수평계): 보정 없이 처짐 10.2° · 비틀림 7.5°
+    # → 10/+7.5 일 때 처짐 2.6° · 비틀림 13.5° → 13/-6 일 때 둘 다 2° 이내 (폰 무게 167g 를 얹은 채)
+    # → 폰 무게를 손으로 받치고 재니 13 은 끝이 2.4° 위 → 10/-6, 블록을 든 채: 처짐 -0.9° · 비틀림 -0.5°
+    parser.add_argument("--side-pitch", type=float, default=10.0,
+                        help="side 명령에서만: 집게 끝을 이만큼 위로 [도] (4번 -값). 실측으로 맞춘 값 10")
     parser.add_argument("--side-roll", type=float, default=-6.0,
                         help="side 명령에서만: 5번을 이만큼 더 돌림 [도]. 실측으로 맞춘 값 -6")
     args = parser.parse_args()

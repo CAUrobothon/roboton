@@ -51,8 +51,13 @@ HOME_TOWER_EXCLUDE_MM = 20.0
 
 # ── 놓기 ─────────────────────────────────────────────────────────────────────────
 APPROACH_CLEAR = 5.0   # 탑 위로 들어갈 때 든 블록 바닥이 탑 꼭대기보다 이만큼 위
-SLOW_FROM = 12.0       # 계산상 닿는 높이보다 이만큼 위부터 천천히 (닿음 기준: moves.LOAD_JUMP_PCT, LAG_DEG)
-PRESS_LIMIT = 3.0      # 계산상 닿는 높이보다 최대 이만큼 더 내려감 (그때까지 변화가 없으면 그냥 놓음)
+# 놓기: 계산상 닿는 높이 + SLOW_FROM 까지 보통 속도 → 그 아래는 SLOW_SPEED_DEG 로 1mm씩
+# → 블록 바닥이 아래 면 + RELEASE_GAP (집게 끝 = 닿는 높이 + RELEASE_GAP) 에서 놓기.
+# 부하로 닿음을 판단하지 않음 (2026-11-28 실측: (0,235)에서 첫 1mm에 부하가 20% 튀어 11mm 위에서 놓음).
+# 뒤처짐(moves.LAG_DEG 1.5°)만 안전장치: 블록이 일찍 닿으면 그 전에 놓음
+SLOW_FROM = 10.0
+SLOW_SPEED_DEG = 10.0
+RELEASE_GAP = 2.0
 CARRY_MIN_Z = CUBE_SIZE_MM + 5.0 + mb.GRASP_Z   # 블록을 들고 다른 블록 위로 지나갈 때 집게 끝 최소 (경고용)
 MIN_SCORE = 0.5
 PICK_TRIES = 3
@@ -81,7 +86,7 @@ class Tower(Moves):
         need = touch + APPROACH_CLEAR
         if top < need:
             raise ik.Unreachable(f"{level}층: 수직 자세로는 탑 위 {need:.0f}mm까지 못 올라감 (최대 {top:.0f}mm)")
-        self.m.check_reachable(self.tx, self.ty, TOWER_YAW, (top, touch - PRESS_LIMIT))
+        self.m.check_reachable(self.tx, self.ty, TOWER_YAW, (top, touch + RELEASE_GAP))
         return top, touch
 
     def place(self, level: int) -> str:
@@ -95,9 +100,12 @@ class Tower(Moves):
         if not m.holding():
             m.gripper(mb.GRIPPER_OPEN)
             return "옮기다 떨어뜨림"
-        slow_start = min(top, touch + SLOW_FROM)
-        m.vertical(self.tx, self.ty, top, slow_start, TOWER_YAW)
-        z, how = self.descend_until_contact(self.tx, self.ty, TOWER_YAW, slow_start, touch - PRESS_LIMIT, touch)
+        release = touch + RELEASE_GAP
+        z, how = self.descend_until_contact(self.tx, self.ty, TOWER_YAW, top, release, touch,
+                                            z_slow=min(top, touch + SLOW_FROM), use_load=False,
+                                            slow_speed=SLOW_SPEED_DEG)
+        if not how.startswith("닿음"):
+            how = f"블록 바닥 {RELEASE_GAP:.0f}mm 위에서 놓음 (집게 끝 {release:.0f}mm)"
         m.gripper(mb.GRIPPER_OPEN)
         self.retreat_up(top, TOWER_YAW)   # 그리퍼가 열리는 반대 방향으로 6mm → 수직으로 올라감
         return f"성공 ({how})"
