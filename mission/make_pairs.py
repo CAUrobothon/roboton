@@ -79,12 +79,32 @@ class Stop(Exception):
     pass
 
 
-def make_detector(cam):
+DETECTOR_OVERRIDES: dict | None = None   # None = Bridge 배치 16 설정 그대로. make_pairs_home 이 집 값으로 바꿈
+
+
+def make_detector(cam, overrides: dict | None = None):
     """비전 팀원 검출기(Bridge의 CubevisionSource, 배치 16)를 우리 카메라에 연결.
     좌표쌍은 대회 때 블록 위치를 알려 줄 검출기와 같은 것으로 찍어야 그 검출기의 버릇까지 H에 맞춰진다.
-    프레임은 camera_capture.Camera(항상 최신 프레임 보관)에서 0.1초 기다린 뒤 가져온다 → 호출 뒤의 새 프레임."""
+    프레임은 camera_capture.Camera(항상 최신 프레임 보관)에서 0.1초 기다린 뒤 가져온다 → 호출 뒤의 새 프레임.
+    overrides: 배치 16 설정 중 바꿀 값만 (예: 집 카메라 높이). None 이면 Bridge 설정 그대로."""
     from vision_interface import CubevisionSource
     last = {}
+    detect, source_name = None, None
+    if overrides:
+        from functools import partial
+        from importlib.resources import files
+        from cubevision.registry import get_pipeline
+        pipeline = get_pipeline("cv.hsv_ranges")
+        params = json.loads(files("vision_interface").joinpath("hsv_batch16.json").read_text(encoding="utf-8"))
+        unknown = [k for k in overrides if k not in params]
+        if unknown:
+            raise ValueError(f"배치 16 설정에 없는 값: {unknown}")
+        params = {**params, **overrides}
+        if pipeline.resolve(params) != params:
+            raise ValueError(f"검출기가 바꾼 값을 그대로 쓸 수 없음 (범위 밖?): {overrides}")
+        detect = partial(pipeline, params=params)
+        source_name = "cubevision:cv.hsv_ranges:batch16+" + ",".join(f"{k}={v}" for k, v in overrides.items())
+        print(f"검출기: 배치 16 + 덮어쓴 값 {overrides}")
 
     def grab():
         time.sleep(0.1)
@@ -98,7 +118,7 @@ def make_detector(cam):
             raise RuntimeError("카메라 프레임을 받지 못했습니다")
         last["frame"] = frame
         return frame
-    return CubevisionSource(grab), last
+    return CubevisionSource(grab, detect, source=source_name), last
 
 
 FOLLOW_PX = 15.0        # 고른 블록을 다음 사진에서 찾을 때 이 픽셀 안의 것만 같은 블록으로 봄
@@ -235,7 +255,7 @@ def main():
     from read_calibration import find_port
 
     cam = Camera(args.camera, *IMAGE_SIZE)
-    detector = make_detector(cam)
+    detector = make_detector(cam, DETECTOR_OVERRIDES)
     cal = json.loads(CAL_FILE.read_text(encoding="utf-8"))
     arm = Arm(args.port or find_port(), cal, args.speed)
     _, pressed_q = mb.make_keys()
@@ -386,7 +406,8 @@ def main():
         "image_size": list(IMAGE_SIZE),
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
         "how": "A안: 목표 자리 위에서 손으로 블록을 건네고 로봇이 내려놓음(ik_grasp). 비전 검출기가 윗면 중심을 찾음",
-        "detector": "cubevision:cv.hsv_ranges:batch16 (Vision-Kinematics-Bridge)",
+        "detector": "cubevision:cv.hsv_ranges:batch16 (Vision-Kinematics-Bridge)"
+                    + (f" + {DETECTOR_OVERRIDES}" if DETECTOR_OVERRIDES else ""),
         "base_z": args.base_z,
         "joint_offset_deg": ik.JOINT_OFFSET_DEG,
         "pairs": pairs,
