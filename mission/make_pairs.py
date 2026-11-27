@@ -1,5 +1,6 @@
 """
 캘리브레이션용 좌표쌍 만들기: 로봇이 블록을 정해진 자리에 놓고 → 팔을 접고 → 카메라가 블록 픽셀을 찾는다.
+픽셀은 비전 팀원 검출기(Vision-Kinematics-Bridge 의 CubevisionSource, 배치 16)의 center_px 를 쓴다.
 
     로봇에 넣은 좌표 (x, y)  ↔  카메라가 본 블록 윗면 중심 (u, v)
 
@@ -56,29 +57,50 @@ class Stop(Exception):
     pass
 
 
-def find_block_px(cam, tries=3):
-    """색 블록(나무 제외)이 딱 하나 보일 때 그 윗면 중심 픽셀의 중앙값. 못 찾으면 (None, 이유)."""
-    import numpy as np
-    import vision
-    us, vs, last, why = [], [], None, "블록이 안 보임"
-    for _ in range(tries * FRAMES):
-        time.sleep(0.1)
-        frame = cam.get_frame()
+def make_detector(cam):
+    """비전 팀원 검출기(Bridge의 CubevisionSource, 배치 16)를 우리 카메라에 연결.
+    좌표쌍은 대회 때 블록 위치를 알려 줄 검출기와 같은 것으로 찍어야 그 검출기의 버릇까지 H에 맞춰진다.
+    프레임은 camera_capture.Camera(항상 최신 프레임 보관)에서 0.1초 기다린 뒤 가져온다."""
+    from vision_interface import CubevisionSource
+    last = {}
+
+    def grab():
+        time.sleep(0.1)  # 호출 뒤에 들어온 새 프레임
+        frame = None
+        for _ in range(50):
+            frame = cam.get_frame()
+            if frame is not None:
+                break
+            time.sleep(0.05)
         if frame is None:
-            continue
-        found = [b for b in vision.detect_blocks(frame, np.eye(3)) if b["color"] != "wood"]
+            raise RuntimeError("카메라 프레임을 받지 못했습니다")
+        last["frame"] = frame
+        return frame
+    return CubevisionSource(grab), last
+
+
+def find_block_px(detector, tries=3):
+    """색 블록(빨강·초록·파랑)이 딱 하나 보일 때 그 윗면 중심 픽셀(center_px)의 중앙값. 못 찾으면 (None, 이유)."""
+    source, last = detector
+    us, vs, shot, why = [], [], None, "블록이 안 보임"
+    for _ in range(tries * FRAMES):
+        scene = source.get_scene()
+        found = [c for c in scene.cubes if c.color.value in ("red", "green", "blue")]
         if len(found) > 1:
             why = f"색 블록이 {len(found)}개 보임 (하나만 두세요)"
             continue
         if len(found) == 1:
-            us.append(found[0]["u"])
-            vs.append(found[0]["v"])
-            last = frame
+            if "partial" in found[0].flags:
+                why = "블록이 일부 가려짐 (팔이 가리는지 확인)"
+                continue
+            us.append(found[0].center_px[0])
+            vs.append(found[0].center_px[1])
+            shot = last["frame"]
             if len(us) >= FRAMES:
                 break
     if len(us) < 3:
         return None, why
-    return (statistics.median(us), statistics.median(vs), last), ""
+    return (statistics.median(us), statistics.median(vs), shot), ""
 
 
 def main():
@@ -112,6 +134,7 @@ def main():
     from read_calibration import find_port
 
     cam = Camera(args.camera, *IMAGE_SIZE)
+    detector = make_detector(cam)
     cal = json.loads(CAL_FILE.read_text(encoding="utf-8"))
     arm = Arm(args.port or find_port(), cal, args.speed)
     _, pressed_q = mb.make_keys()
@@ -167,7 +190,7 @@ def main():
             place(x, y)
             fold()
             while True:
-                got, why = find_block_px(cam)
+                got, why = find_block_px(detector)
                 if got:
                     break
                 if input(f"  ⚠️ {why}. Enter = 다시 보기 / s = 이 점 건너뛰기: ").strip().lower() == "s":
@@ -196,7 +219,8 @@ def main():
     out.write_text(json.dumps({
         "image_size": list(IMAGE_SIZE),
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
-        "how": "로봇이 robot_mm 에 블록을 놓고(ik_grasp) 카메라가 윗면 중심을 찾음 (roboton vision.py)",
+        "how": "로봇이 robot_mm 에 블록을 놓고(ik_grasp) 비전 검출기가 윗면 중심(center_px)을 찾음",
+        "detector": "cubevision:cv.hsv_ranges:batch16 (Vision-Kinematics-Bridge)",
         "base_z": args.base_z,
         "joint_offset_deg": ik.JOINT_OFFSET_DEG,
         "pairs": pairs,
