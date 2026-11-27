@@ -102,21 +102,82 @@ def make_detector(cam):
     return CubevisionSource(grab), last
 
 
+FOLLOW_PX = 15.0        # 고른 블록을 다음 사진에서 찾을 때 이 픽셀 안의 것만 같은 블록으로 봄
+
+
+def _colored(scene):
+    return [c for c in scene.cubes if c.color.value in ("red", "green", "blue")]
+
+
+def pick_among(frame, cubes) -> int | None:
+    """색 블록이 여러 개일 때: 번호와 테두리를 그린 화면에서 사람이 고른다.
+    번호 키(1~9) 또는 마우스 클릭 → 인덱스, s → None."""
+    import cv2
+    view = frame.copy()
+    print(f"  ⚠️ 색 블록이 {len(cubes)}개 보입니다:")
+    for i, c in enumerate(cubes, start=1):
+        u, v = c.center_px
+        if c.corners_px:
+            pts = [(int(round(a)), int(round(b))) for a, b in c.corners_px]
+            for j in range(4):
+                cv2.line(view, pts[j], pts[(j + 1) % 4], (0, 255, 255), 2)
+        cv2.drawMarker(view, (int(round(u)), int(round(v))), (0, 255, 255), cv2.MARKER_CROSS, 16, 2)
+        cv2.putText(view, str(i), (int(u) + 10, int(v) - 10), 0, 1.0, (0, 0, 255), 3)
+        print(f"     {i}: {c.color.value:5} 픽셀 ({u:.0f}, {v:.0f}) 넓이 {c.area_px2:.0f}px²"
+              + (f"  표시 {list(c.flags)}" if c.flags else ""))
+    cv2.putText(view, f"{len(cubes)} blocks: press number / click the placed block | s = skip",
+                (15, 30), 0, 0.7, (255, 255, 0), 2)
+    cv2.imshow(WINDOW, view)
+    print("  → 카메라 창에서 방금 놓은 블록의 번호를 누르거나 클릭하세요 (s = 이 점 건너뛰기)")
+    clicked = {}
+
+    def on_mouse(event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            clicked["xy"] = (x, y)
+    cv2.setMouseCallback(WINDOW, on_mouse)
+    try:
+        while True:
+            k = cv2.waitKey(50) & 0xFF
+            if k == ord("s"):
+                return None
+            if ord("1") <= k <= ord("9") and k - ord("1") < len(cubes):
+                return k - ord("1")
+            if "xy" in clicked:
+                x, y = clicked.pop("xy")
+                i = min(range(len(cubes)), key=lambda j: math.hypot(cubes[j].center_px[0] - x,
+                                                                   cubes[j].center_px[1] - y))
+                if math.hypot(cubes[i].center_px[0] - x, cubes[i].center_px[1] - y) < 80:
+                    return i
+    finally:
+        cv2.setMouseCallback(WINDOW, lambda *a: None)
+
+
 def find_block_px(detector):
-    """색 블록 하나의 윗면 중심 픽셀. 6장 모두 보이고, 가려지지 않고, 서로 1픽셀 안이어야 통과.
+    """방금 놓은 색 블록의 윗면 중심 픽셀. 6장 모두 보이고, 가려지지 않고, 서로 1픽셀 안이어야 통과.
+    색 블록이 여러 개 보이면 화면에서 사람이 고르고, 그 블록만 따라간다.
     반환 ((u, v, frame), "") 또는 (None, 이유)."""
     source, last = detector
+    first = _colored(source.get_scene())
+    if not first:
+        return None, "블록이 안 보임"
+    if len(first) == 1:
+        target = first[0].center_px
+    else:
+        i = pick_among(last["frame"], first)
+        if i is None:
+            return None, "고르지 않고 건너뜀"
+        target = first[i].center_px
     us, vs, frame = [], [], None
     for _ in range(FRAMES):
-        found = [c for c in source.get_scene().cubes if c.color.value in ("red", "green", "blue")]
-        if not found:
-            return None, "블록이 안 보임"
-        if len(found) > 1:
-            return None, f"색 블록이 {len(found)}개 보임 (판 위에 하나만 두세요)"
-        if "partial" in found[0].flags:
+        near = [c for c in _colored(source.get_scene())
+                if math.hypot(c.center_px[0] - target[0], c.center_px[1] - target[1]) < FOLLOW_PX]
+        if not near:
+            return None, "고른 블록을 다음 사진에서 못 찾음 (움직였거나 가려짐)"
+        c = min(near, key=lambda c: math.hypot(c.center_px[0] - target[0], c.center_px[1] - target[1]))
+        if "partial" in c.flags:
             return None, "블록이 일부 가려짐 (팔이 가리는지 확인)"
-        us.append(found[0].center_px[0])
-        vs.append(found[0].center_px[1])
+        us.append(c.center_px[0])
+        vs.append(c.center_px[1])
         frame = last["frame"]
     u, v = statistics.median(us), statistics.median(vs)
     spread = max(math.hypot(a - u, b - v) for a, b in zip(us, vs))
@@ -273,6 +334,8 @@ def main():
             saved = False
             while True:
                 got, why = find_block_px(detector)
+                if not got and why == "고르지 않고 건너뜀":
+                    break
                 if not got:
                     ans = input(f"  ⚠️ {why}. Enter = 다시 보기 / s = 이 점 버리기: ").strip().lower()
                     if ans == "s":
