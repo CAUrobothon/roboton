@@ -23,6 +23,10 @@ LAG_DEG = 1.5          # 관절이 명령 각도를 이만큼 못 따라오면 �
 SLOW_SPEED = 3.0       # 느린 구간(z_slow 아래) 관절 속도 [도/초]
 ADDR_PRESENT_LOAD = (60, 2)   # STS3215: 0~1000 = 0~100%, 10번 비트 = 방향
 # ── 놓은 뒤: 옆으로 비켜 올라오기 ───────────────────────────────────────────────
+# ── 집기: 손목(5번) 각도 후보 ─────────────────────────────────────────────────────
+# 0 = 지금까지와 같음. 못 집을 때만 ±90° 더 돌려 고정 집게를 블록의 다른 면에 댐 (경기장 끝 블록).
+# 180°는 쓰지 않음 (옆면이면 반경 ~247까지 닿아서 충분, 5번 실제 각도 ±135° 이내)
+ROLL_CHOICES = (0, 1, -1)
 RETREAT_SIDE_MM = 6.0  # 그리퍼가 열리는 반대 방향으로 이만큼 옮긴 뒤 올라감 (고정 집게가 블록 옆면을 긁지 않게)
 
 
@@ -123,21 +127,60 @@ class Moves:
             zi = z + (top_z - z) * i / steps
             m._send(ik.ik_topdown(x, y, zi, yaw, self.limits), settle=0.0 if i < steps else 0.15)
 
-    def carry(self, x, y, z, yaw, label="", gripper=None):
+    # ── 손목(5번) 90° 선택: 경기장 끝 블록 ─────────────────────────────────────────
+    def _grasp_q(self, x, y, z, yaw, k=0):
+        return ik.ik_grasp(x, y, z, yaw, self.limits, roll_quarter=k)
+
+    def _travel_z_k(self, x, y, yaw, k) -> float | None:
+        """roll_quarter=k 일 때 (x, y) 위 이동 높이 = min(상한, 갈 수 있는 최대 높이 - 2). 바닥에서도 안 되면 None."""
+        def ok(z):
+            try:
+                self._grasp_q(x, y, z, yaw, k)
+                return True
+            except ik.Unreachable:
+                return False
+        if ok(mb.TRAVEL_Z_MAX):
+            return mb.TRAVEL_Z_MAX
+        if not ok(mb.GRASP_Z):
+            return None
+        lo, hi = mb.GRASP_Z, mb.TRAVEL_Z_MAX
+        for _ in range(12):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if ok(mid) else (lo, mid)
+        return max(mb.GRASP_Z, lo - 2.0)
+
+    def choose_roll(self, x, y, yaw):
+        """손목 후보 0, +90°, -90° 중 집을 수 있는 첫 번째 (0이 되면 지금과 똑같음). 반환 (k, 이동 높이)."""
+        for k in ROLL_CHOICES:
+            tz = self._travel_z_k(x, y, yaw, k)
+            if tz is not None and tz >= mb.GRASP_Z + 10:
+                return k, tz
+        raise ik.Unreachable(f"({x:.0f}, {y:.0f}) 위로 내려갈 여유 높이가 없음 (손목 0, ±90° 모두)")
+
+    def _pose_k(self, x, y, z, yaw, k, gripper=None, min_path_z=None, label="", settle=0.15):
+        self.m._send(self._grasp_q(x, y, z, yaw, k), settle=settle, min_path_z=min_path_z, label=label,
+                     gripper=gripper)
+
+    def _vertical_k(self, x, y, z_from, z_to, yaw, k):
+        import math
+        n = max(1, math.ceil(abs(z_to - z_from) / mb.DESCENT_STEP))
+        for i in range(1, n + 1):
+            z = z_from + (z_to - z_from) * i / n
+            self.m._send(self._grasp_q(x, y, z, yaw, k), settle=0.0 if i < n else 0.2)
+
+    def carry(self, x, y, z, yaw, label="", gripper=None, roll_quarter=0):
         """지금 자리(블록을 든 채) → (x, y, z). 바로 가면 관절 보간 중 팔이 처지므로,
         안전 반경 SAFE_R(수직 자세로 가장 높이 올라가는 곳)까지 들어와 → 그 반경에서 돌고 → 목표로 나간다.
         중간점은 그 자리에서 갈 수 있는 가장 높은 곳(65mm 이하)으로, 처짐 보정 없이 지나간다."""
         import math
         m = self.m
+        k = roll_quarter
         # 바로 가도 경로가 처지지 않으면(FK로 20등분 검사) 우회하지 않는다 → 시간 절약
-        q_goal = ik.ik_grasp(x, y, z, yaw, self.limits)
-        lowest = min(ik.fk({n: m.q[n] + (q_goal[n] - m.q[n]) * k / 20 for n in ik.JOINTS})["tcp"][2]
-                     for k in range(1, 20))
+        q_goal = self._grasp_q(x, y, z, yaw, k)
+        lowest = min(ik.fk({n: m.q[n] + (q_goal[n] - m.q[n]) * s / 20 for n in ik.JOINTS})["tcp"][2]
+                     for s in range(1, 20))
         if lowest >= CARRY_MIN_Z:
-            if gripper is not None:
-                m.pose(x, y, z, yaw, label=label, gripper=gripper)
-            else:
-                m.pose(x, y, z, yaw, label=label)
+            self._pose_k(x, y, z, yaw, k, gripper=gripper, label=label)
             return
         x0, y0 = self._xy_now()
         a0, a1 = math.atan2(y0, x0), math.atan2(y, x)
@@ -146,9 +189,9 @@ class Moves:
         path = [(SAFE_R, a0)] + [(SAFE_R, a0 + da * i / steps) for i in range(1, steps + 1)]
         for i, (r, a) in enumerate(path):
             wx, wy = r * math.cos(a), r * math.sin(a)
-            wz = min(mb.TRAVEL_Z_MAX, m.travel_z(wx, wy, yaw))
-            self._waypoint(ik.ik_grasp(wx, wy, wz, yaw, self.limits), label, gripper if i == 0 else None)
-        m.pose(x, y, z, yaw, min_path_z=CARRY_MIN_Z, label=label)
+            wz = self._travel_z_k(wx, wy, yaw, k) or mb.GRASP_Z
+            self._waypoint(self._grasp_q(wx, wy, wz, yaw, k), label, gripper if i == 0 else None)
+        self._pose_k(x, y, z, yaw, k, min_path_z=CARRY_MIN_Z, label=label)
 
     def _waypoint(self, q, label, gripper=None):
         """중간점: 멈추지 않고(settle 0) 처짐 보정 없이 지나감. 시간 추정 · 경로 높이 검사는 Mover에 맡김."""
@@ -172,19 +215,18 @@ class Moves:
         """판 위 블록 집기: 위로 가서 벌리기 → 수직 하강 → 닫기 → 물렸는지 → 들어 올리기.
         from_photo: 지금 사진 자세면 True (팔 펴기 → 돌리기), 다른 곳(바구니 위 등)이면 False (안전 반경 경유)."""
         m = self.m
-        tz = m.travel_z(x, y, yaw)
-        m.check_reachable(x, y, yaw, (tz, mb.GRASP_Z))
-        if tz < mb.GRASP_Z + 10:
-            raise ik.Unreachable(f"({x:.0f}, {y:.0f}) 위로 내려갈 여유 높이가 없음")
+        k, tz = self.choose_roll(x, y, yaw)   # 보통 k=0 (지금과 같음). 경기장 끝이면 손목 ±90°
+        if k:
+            print(f"    (경기장 끝 블록: 손목을 {90 * k:+d}° 더 돌려 고정 집게를 다른 면에 대고 잡음)")
         if from_photo:
-            self.go_above(x, y, tz, yaw)
+            self._pose_k(x, y, tz, yaw, k, gripper=mb.GRIPPER_OPEN)
         else:
-            self.carry(x, y, tz, yaw, label="블록 위로", gripper=mb.GRIPPER_OPEN)  # 첫 중간점에서 벌림
-        m.vertical(x, y, tz, mb.GRASP_Z, yaw)
+            self.carry(x, y, tz, yaw, label="블록 위로", gripper=mb.GRIPPER_OPEN, roll_quarter=k)  # 첫 중간점에서 벌림
+        self._vertical_k(x, y, tz, mb.GRASP_Z, yaw, k)
         m.gripper(mb.GRIPPER_CLOSE)
         if not m.holding():
             m.gripper(mb.GRIPPER_OPEN)
-            m.vertical(x, y, mb.GRASP_Z, tz, yaw)
+            self._vertical_k(x, y, mb.GRASP_Z, tz, yaw, k)
             return False
-        m.vertical(x, y, mb.GRASP_Z, tz, yaw)
+        self._vertical_k(x, y, mb.GRASP_Z, tz, yaw, k)
         return m.holding()

@@ -202,10 +202,12 @@ def _wrap90(a):
 
 
 def ik_topdown(x: float, y: float, z: float, yaw_deg: float = 0.0, limits: Limits | None = None,
-               tol_mm: float = 0.01) -> dict:
+               tol_mm: float = 0.01, roll_quarter: int = 0) -> dict:
     """
     집게를 수직 아래로 향하게 하고 TCP를 대회 좌표 (x, y, z)에 둔다.
     yaw_deg: 블록 한 면의 방향(대회 좌표계, 반시계 +). 집게가 그 면을 마주 보고 닫히도록 손목을 돌린다.
+    roll_quarter: 손목(5번)을 기본 각도에서 90° × 이 값만큼 더 돌린다 (0, ±1). 정육면체는 90°마다 같아서
+                  똑같이 잡히지만 고정 집게가 블록의 다른 면에 온다 → 경기장 끝 블록에 닿게 할 때 씀.
 
     TCP가 손목 회전축에서 7.9mm 떨어져 있어서 손목을 돌리면 TCP가 조금 움직인다.
     → 평면 해를 구한 뒤 FK로 오차를 재서 목표를 보정하는 것을 반복한다 (보통 2~3회).
@@ -213,7 +215,7 @@ def ik_topdown(x: float, y: float, z: float, yaw_deg: float = 0.0, limits: Limit
     target = np.array([x, y, z], dtype=float)
     aim = target.copy()
     for _ in range(10):
-        q = _ik_once(*aim, yaw_deg)
+        q = _ik_once(*aim, yaw_deg, roll_quarter)
         err = fk(q)["tcp"] - target
         if np.linalg.norm(err) < tol_mm:
             break
@@ -225,24 +227,26 @@ def ik_topdown(x: float, y: float, z: float, yaw_deg: float = 0.0, limits: Limit
     return q
 
 
-def ik_grasp(x: float, y: float, z: float, yaw_deg: float = 0.0, limits: Limits | None = None) -> dict:
+def ik_grasp(x: float, y: float, z: float, yaw_deg: float = 0.0, limits: Limits | None = None,
+             roll_quarter: int = 0) -> dict:
     """
     (x, y) = 블록 중심. 고정 집게가 블록 옆면에 오도록, 집게 끝(TCP)을 "움직이는 집게가 벌어지는 방향의 반대쪽"으로
     GRASP_OFFSET_MM 만큼 비킨 자세를 구한다. 블록을 들고 옮길 때도 같은 함수를 쓰면 블록 중심이 (x, y)에 온다.
+    roll_quarter: ik_topdown 과 같음 (손목을 90° × 값 더 돌려 고정 집게를 다른 면에).
     """
     tx, ty = x, y
     for _ in range(8):  # 비키는 방향이 자세에 따라 조금씩 바뀌므로 몇 번 반복
-        q = ik_topdown(tx, ty, z, yaw_deg, limits)
+        q = ik_topdown(tx, ty, z, yaw_deg, limits, roll_quarter=roll_quarter)
         o = fk(q)["open_dir"][:2]
         o = o / np.linalg.norm(o)
         nx, ny = x - GRASP_OFFSET_MM * o[0], y - GRASP_OFFSET_MM * o[1]
         if math.hypot(nx - tx, ny - ty) < 0.05:
             break
         tx, ty = nx, ny
-    return ik_topdown(tx, ty, z, yaw_deg, limits)
+    return ik_topdown(tx, ty, z, yaw_deg, limits, roll_quarter=roll_quarter)
 
 
-def _ik_once(x: float, y: float, z: float, yaw_deg: float) -> dict:
+def _ik_once(x: float, y: float, z: float, yaw_deg: float, roll_quarter: int = 0) -> dict:
     p = world_to_robot(x, y, z)
 
     # 1번: 위에서 봤을 때 방향. URDF에서 +회전은 로봇 오른쪽(-Y)으로 돈다 → 부호 반대
@@ -274,7 +278,7 @@ def _ik_once(x: float, y: float, z: float, yaw_deg: float) -> dict:
 
     # 여기까지는 실제(URDF) 각도 → 모터에 보낼 각도로 바꾼다
     q = _to_motor({"shoulder_pan": pan, "shoulder_lift": q2, "elbow_flex": q3, "wrist_flex": q4, "wrist_roll": 0.0})
-    q["wrist_roll"] = _solve_roll(q, yaw_deg)
+    q["wrist_roll"] = _solve_roll(q, yaw_deg) + 90.0 * roll_quarter
     return q
 
 
