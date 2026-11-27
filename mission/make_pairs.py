@@ -7,7 +7,7 @@
     1. 좌표 입력 (Enter = 다음 추천 자리)
     2. 로봇이 그 자리 위 공중으로 가서 그리퍼를 벌림
     3. 사람이 블록을 끼우고 Enter → 그리퍼 닫기 (물렸는지 확인)
-    4. 수직으로 내려가 집게 끝 7mm에서 놓기 (그 전에 뒤처짐 1.5°가 걸리면 거기서)
+    4. 수직으로 내려가 집게 끝 15mm부터는 10°/s로 천천히 → 7mm에서 놓기 (그 전에 뒤처짐 1.5°가 걸리면 거기서)
        → 그리퍼가 열리는 반대 방향으로 6mm 비키고 → 수직으로 올라감 (블록 옆면을 긁지 않게)
     5. 기본 자세(사용자가 정한 접은 자세, PHOTO_DEG)로 돌아가 멈춘 뒤 0.5초 기다림
        ⚠️ 기본 자세의 집게 끝은 정면 (-17, 127) 근처로 낮게 내려온다 → 그 근처 좌표는 피할 것
@@ -63,9 +63,12 @@ PRESETS = [
 PHOTO_DEG = {"shoulder_pan": -7.47, "shoulder_lift": -108.70, "elbow_flex": 87.56,
              "wrist_flex": 86.81, "wrist_roll": -21.49}
 YAW = 0.0
-# 놓기: 보통 속도로 10mm씩 내려가 집게 끝이 RELEASE_TIP_Z(판 위 7mm)에 오면 그 자리에서 놓음.
+# 놓기: 보통 속도(--speed)로 10mm씩 내려가다 집게 끝 SLOW_FROM_Z(15mm)부터는 SLOW_SPEED_DEG(10°/s)로 1mm씩,
+# 집게 끝이 RELEASE_TIP_Z(판 위 7mm)에 오면 그 자리에서 놓음.
 # 그 전에 뒤처짐 1.5°(moves.LAG_DEG)가 걸리면(블록이 일찍 닿음) 거기서 놓음. 부하 기준은 쓰지 않음.
 # (2026-11-28 실측: 판에 닿아도 뒤처짐이 0.7° 이하라 뒤처짐만으로는 닿음을 못 잡음 → 높이로 정함)
+SLOW_FROM_Z = 15.0
+SLOW_SPEED_DEG = 10.0
 RELEASE_TIP_Z = 7.0
 IMAGE_SIZE = (1280, 720)
 FRAMES = 6              # 픽셀 = 사진 6장의 중앙값
@@ -230,7 +233,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base-z", type=float, default=-17.5, help="판 윗면(z=0) 기준 베이스 바닥 높이. 집 책상 0")
     ap.add_argument("--camera", type=int, default=1)
-    ap.add_argument("--speed", type=float, default=15.0, help="관절 최대 속도 (도/초, 기본 15)")
+    ap.add_argument("--speed", type=float, default=25.0, help="관절 최대 속도 (도/초, 기본 25)")
     ap.add_argument("--port")
     args = ap.parse_args()
     if not 0 < args.speed <= 30:
@@ -339,8 +342,8 @@ def main():
 
             # 4. 집게 끝 7mm까지 내려가 놓기 (그 전에 뒤처짐이 걸리면 거기서)
             #    → 그리퍼가 열리는 반대 방향으로 6mm 비키고 수직으로 올라오기
-            _, how = mv.descend_until_contact(x, y, YAW, tz, RELEASE_TIP_Z, touch, z_slow=RELEASE_TIP_Z,
-                                              use_load=False)
+            _, how = mv.descend_until_contact(x, y, YAW, tz, RELEASE_TIP_Z, touch, z_slow=SLOW_FROM_Z,
+                                              use_load=False, slow_speed=SLOW_SPEED_DEG)
             if not how.startswith("닿음"):
                 how = f"집게 끝 {RELEASE_TIP_Z:.0f}mm에서 놓음"
             print(f"  놓기: {how}")

@@ -58,10 +58,11 @@ class Moves:
         """기본 자세에서 (x, y) 위로 바로 가기. 그리퍼는 벌림."""
         self.m.pose(x, y, z, yaw, gripper=mb.GRIPPER_OPEN)
 
-    def descend_until_contact(self, x, y, yaw, z_from, z_bottom, touch, *, z_slow=None, use_load=True):
+    def descend_until_contact(self, x, y, yaw, z_from, z_bottom, touch, *, z_slow=None, use_load=True,
+                              slow_speed=SLOW_SPEED):
         """(x, y) = 블록 중심. 집게 끝 z_from에서 z_bottom까지 수직으로 내려가며 닿음을 본다.
         - z_slow 없음: 처음부터 1mm씩, 지금 속도로 (미션 1)
-        - z_slow 있음: z_slow 위는 10mm씩 지금 속도, z_slow 아래는 1mm씩 SLOW_SPEED 로 (make_pairs)
+        - z_slow 있음: z_slow 위는 10mm씩 지금 속도, z_slow 아래는 1mm씩 slow_speed [도/초] 로 (make_pairs)
         닿음 = 뒤처짐(LAG_DEG) 초과, use_load면 부하(LOAD_JUMP_PCT) 초과도. 전 구간 처짐 보정 끔 (닿았을 때 더 밀지 않게).
         touch = 계산상 닿는 집게 끝 높이 (출력용). 반환 (멈춘 집게 끝 z, 설명)."""
         import time
@@ -78,7 +79,7 @@ class Moves:
                 self.check()
                 slow = z_slow is None or z <= z_slow + 1e-6
                 step = SLOW_STEP if slow else min(mb.DESCENT_STEP, z - z_slow)
-                arm.speed = SLOW_SPEED if (slow and z_slow is not None) else normal_speed
+                arm.speed = slow_speed if (slow and z_slow is not None) else normal_speed
                 z_next = max(z_bottom, z - step)
                 try:
                     q = ik.ik_grasp(x, y, z_next, yaw, self.limits)
