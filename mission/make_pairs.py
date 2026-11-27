@@ -7,8 +7,8 @@
     1. 좌표 입력 (Enter = 다음 추천 자리)
     2. 로봇이 그 자리 위 공중으로 가서 그리퍼를 벌림
     3. 사람이 블록을 끼우고 Enter → 그리퍼 닫기 (물렸는지 확인)
-    4. 수직으로 내려가다 마지막 12mm는 1mm씩 → 뒤처짐 1.5° 또는 부하 8% = 판에 닿음 → 놓기
-       → 그리퍼가 열리는 반대 방향으로 4mm 비키고 → 수직으로 올라감 (블록 옆면을 긁지 않게)
+    4. 수직으로 내려가다 집게 끝 7mm부터는 1mm씩 느리게 → 뒤처짐 1.5° = 판에 막힘 → 놓기
+       → 그리퍼가 열리는 반대 방향으로 6mm 비키고 → 수직으로 올라감 (블록 옆면을 긁지 않게)
     5. 기본 자세(사용자가 정한 접은 자세, PHOTO_DEG)로 돌아가 멈춘 뒤 0.5초 기다림
        ⚠️ 기본 자세의 집게 끝은 정면 (-17, 127) 근처로 낮게 내려온다 → 그 근처 좌표는 피할 것
     6. 비전 팀원 검출기(Bridge, 배치 16)가 블록 윗면 중심을 찾음: 6장이 모두 1픽셀 안에서 같아야 통과
@@ -63,11 +63,11 @@ PRESETS = [
 PHOTO_DEG = {"shoulder_pan": -7.47, "shoulder_lift": -108.70, "elbow_flex": 87.56,
              "wrist_flex": 86.81, "wrist_roll": -21.49}
 YAW = 0.0
-# 놓기: 계산상 닿는 높이(집게 끝 = GRASP_Z)보다 SLOW_FROM 위부터 1mm씩 내려가다가
-# 뒤처짐 1.5° 또는 부하 8% (mission/moves.py) 를 넘으면 = 블록이 판에 닿음 → 그 자리에서 놓기.
-# 감지가 안 돼도 집게 끝이 판에 닿기 직전(BOTTOM_TIP_Z)에서는 멈추고 경고 후 놓음 (집게가 판을 찍지 않게)
-SLOW_FROM = 12.0
-BOTTOM_TIP_Z = 0.5
+# 놓기: 집게 끝 SLOW_Z(판 위 7mm)까지는 보통 속도, 그 아래는 1mm씩 느리게(moves.SLOW_SPEED 3°/s).
+# 뒤처짐 1.5°(moves.LAG_DEG)가 걸리면 = 블록이 판에 막힘 → 그 자리에서 놓기. 부하 기준은 쓰지 않음.
+# 높이 제한 없음. 계산이 끝없이 내려가지 않게만, 물리적으로 갈 수 없는 판 아래 5mm(SANITY_TIP_Z)에서 멈춤
+SLOW_Z = 7.0
+SANITY_TIP_Z = -5.0
 IMAGE_SIZE = (1280, 720)
 FRAMES = 6              # 픽셀 = 사진 6장의 중앙값
 STABLE_PX = 1.0         # 6장이 모두 중앙값에서 이 안이어야 통과 (움직이는 중이면 걸러짐)
@@ -225,7 +225,7 @@ def main():
     def check_target(x, y):
         """닿으면 이동 높이, 아니면 Unreachable."""
         tz = planner.travel_z(x, y, YAW)
-        planner.check_reachable(x, y, YAW, (tz, BOTTOM_TIP_Z))
+        planner.check_reachable(x, y, YAW, (tz, 0.0))
         if tz < touch + 15:
             raise ik.Unreachable(f"위에서 내려올 여유 높이가 없음 ({tz:.0f}mm)")
         return tz
@@ -318,10 +318,8 @@ def main():
                 go_photo()
                 continue
 
-            # 4. 내려가서 닿을 때 놓기 → 그리퍼가 열리는 반대 방향으로 4mm 비키고 수직으로 올라오기
-            slow_start = min(tz, touch + SLOW_FROM)
-            m.vertical(x, y, tz, slow_start, YAW)
-            _, how = mv.descend_until_contact(x, y, YAW, slow_start, BOTTOM_TIP_Z, touch)
+            # 4. 내려가서 뒤처짐이 걸리면 놓기 → 그리퍼가 열리는 반대 방향으로 6mm 비키고 수직으로 올라오기
+            _, how = mv.descend_until_contact(x, y, YAW, tz, SANITY_TIP_Z, touch, z_slow=SLOW_Z, use_load=False)
             print(f"  놓기: {how}")
             m.gripper(mb.GRIPPER_OPEN)
             mv.retreat_up(tz, YAW)

@@ -20,9 +20,10 @@ SLOW_STEP = 1.0        # 천천히 내려갈 때 한 번에 [mm]
 LOAD_JOINTS = ("shoulder_lift", "elbow_flex", "wrist_flex")
 LOAD_JUMP_PCT = 8.0    # 세 관절 부하 변화의 합이 이만큼(%) 넘으면 닿은 것  ※ 실측으로 조정
 LAG_DEG = 1.5          # 관절이 명령 각도를 이만큼 못 따라오면 닿은 것 (뒤처짐)
+SLOW_SPEED = 3.0       # 느린 구간(z_slow 아래) 관절 속도 [도/초]
 ADDR_PRESENT_LOAD = (60, 2)   # STS3215: 0~1000 = 0~100%, 10번 비트 = 방향
 # ── 놓은 뒤: 옆으로 비켜 올라오기 ───────────────────────────────────────────────
-RETREAT_SIDE_MM = 4.0  # 그리퍼가 열리는 반대 방향으로 이만큼 옮긴 뒤 올라감 (고정 집게가 블록 옆면을 긁지 않게)
+RETREAT_SIDE_MM = 6.0  # 그리퍼가 열리는 반대 방향으로 이만큼 옮긴 뒤 올라감 (고정 집게가 블록 옆면을 긁지 않게)
 
 
 def read_load(arm, name: str) -> float:
@@ -53,35 +54,48 @@ class Moves:
         """기본 자세에서 (x, y) 위로 바로 가기. 그리퍼는 벌림."""
         self.m.pose(x, y, z, yaw, gripper=mb.GRIPPER_OPEN)
 
-    def descend_until_contact(self, x, y, yaw, z_from, z_bottom, touch):
-        """(x, y) = 블록 중심. 집게 끝 z_from에서 1mm씩 z_bottom까지 수직으로 내려가며
-        부하(LOAD_JUMP_PCT) · 뒤처짐(LAG_DEG)을 본다. 둘 중 하나라도 넘으면 그 자리에서 멈춘다.
-        touch = 계산상 닿는 집게 끝 높이 (출력용). 처짐 보정은 끈다 (닿았을 때 더 밀지 않게).
-        반환 (멈춘 집게 끝 z, 설명)."""
-        import math
+    def descend_until_contact(self, x, y, yaw, z_from, z_bottom, touch, *, z_slow=None, use_load=True):
+        """(x, y) = 블록 중심. 집게 끝 z_from에서 z_bottom까지 수직으로 내려가며 닿음을 본다.
+        - z_slow 없음: 처음부터 1mm씩, 지금 속도로 (미션 1)
+        - z_slow 있음: z_slow 위는 10mm씩 지금 속도, z_slow 아래는 1mm씩 SLOW_SPEED 로 (make_pairs)
+        닿음 = 뒤처짐(LAG_DEG) 초과, use_load면 부하(LOAD_JUMP_PCT) 초과도. 전 구간 처짐 보정 끔 (닿았을 때 더 밀지 않게).
+        touch = 계산상 닿는 집게 끝 높이 (출력용). 반환 (멈춘 집게 끝 z, 설명)."""
         import time
         if self.arm is None:
             self.m.vertical(x, y, z_from, touch, yaw)
             return touch, "dry-run: 계산 높이에서 놓음"
         arm = self.arm
+        normal_speed = arm.speed
         time.sleep(0.15)
-        base = {n: read_load(arm, n) for n in LOAD_JOINTS}
+        base = {n: read_load(arm, n) for n in LOAD_JOINTS} if use_load else {}
         z, log = z_from, []
-        while z > z_bottom:
-            self.check()
-            z = max(z_bottom, z - SLOW_STEP)
-            q = ik.ik_grasp(x, y, z, yaw, self.limits)
-            goal = {n: arm.deg_to_raw(n, q[n]) for n in ik.JOINTS}
-            arm.move_together(goal, self.check, settle=0.05, correct=False)
-            self.m.q = q
-            jump = sum(abs(read_load(arm, n) - base[n]) for n in LOAD_JOINTS)
-            lag = max(abs(arm.present(n) - goal[n]) * 360 / 4095 for n in LOAD_JOINTS)
-            log.append(f"{z:.0f}:{jump:.0f}%/{lag:.1f}°")
-            if jump > LOAD_JUMP_PCT or lag > LAG_DEG:
-                print(f"    부하 기록 (집게 끝 높이:부하변화/뒤처짐) {' '.join(log)}")
-                return z, f"닿음 감지 z={z:.1f} (계산 {touch:.1f}), 부하 +{jump:.0f}%, 뒤처짐 {lag:.1f}°"
-        print(f"    부하 기록 (집게 끝 높이:부하변화/뒤처짐) {' '.join(log)}")
-        return z, f"⚠️ 감지 없이 바닥 한계 z={z:.1f}까지 내려와 놓음 (계산 {touch:.1f}) → 기준값 확인 필요"
+        try:
+            while z > z_bottom:
+                self.check()
+                slow = z_slow is None or z <= z_slow + 1e-6
+                step = SLOW_STEP if slow else min(mb.DESCENT_STEP, z - z_slow)
+                arm.speed = SLOW_SPEED if (slow and z_slow is not None) else normal_speed
+                z_next = max(z_bottom, z - step)
+                try:
+                    q = ik.ik_grasp(x, y, z_next, yaw, self.limits)
+                except ik.Unreachable:
+                    break
+                z = z_next
+                goal = {n: arm.deg_to_raw(n, q[n]) for n in ik.JOINTS}
+                arm.move_together(goal, self.check, settle=0.05, correct=False)
+                self.m.q = q
+                jump = sum(abs(read_load(arm, n) - base[n]) for n in LOAD_JOINTS) if use_load else 0.0
+                lag = max(abs(arm.present(n) - goal[n]) * 360 / 4095 for n in LOAD_JOINTS)
+                if slow:
+                    log.append(f"{z:.0f}:{jump:.0f}%/{lag:.1f}°" if use_load else f"{z:.0f}:{lag:.1f}°")
+                if (use_load and jump > LOAD_JUMP_PCT) or lag > LAG_DEG:
+                    print(f"    기록 (집게 끝 높이:{'부하변화/' if use_load else ''}뒤처짐) {' '.join(log)}")
+                    return z, (f"닿음 감지 z={z:.1f} (계산 {touch:.1f})"
+                               + (f", 부하 +{jump:.0f}%" if use_load else "") + f", 뒤처짐 {lag:.1f}°")
+        finally:
+            arm.speed = normal_speed
+        print(f"    기록 (집게 끝 높이:{'부하변화/' if use_load else ''}뒤처짐) {' '.join(log)}")
+        return z, f"⚠️ 감지 없이 z={z:.1f}까지 내려와 놓음 (계산 {touch:.1f}) → 기준값 확인 필요"
 
     def retreat_up(self, top_z, yaw, side_mm: float = RETREAT_SIDE_MM):
         """그리퍼를 연 뒤: 지금 높이에서 집게 끝을 '그리퍼가 열리는 반대 방향'으로 side_mm 옮기고
