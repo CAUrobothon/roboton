@@ -46,6 +46,13 @@ TCP_EXTRA_MM = 5.0
 GRASP_OFFSET_MM = 15.0
 # gripper_frame_joint. gripper_link의 -z 방향 = 집게가 뻗은 방향이므로 z에 보정값을 더 뺀다
 _TCP = ([-0.0079, -0.000218121, -0.0981274 - TCP_EXTRA_MM / 1000], [0, 3.14159, 0])
+# 관절 0° 보정: 모터가 읽는 각도 − 실제(URDF) 각도 [deg]. fk/ik가 알아서 더하고 빼므로 다른 코드는 모터 각도만 쓰면 된다.
+# 실측(2026-11-27): 좌우 150mm 두 점이 353mm로 찍힘 = 어느 방향이든 바깥으로 약 26mm 더 감 (거리 무관 일정)
+#   + 옆 사진에서 집게 끝이 바깥으로 기울어 있음 → 손목(4번) 0°가 어긋남. 4번 +1° = 집게 끝 약 2.9mm 안쪽
+#   9° → 310mm, 11° → 300mm 확인 (move_to --wrist-offset)
+# shoulder_pan: 로봇이 찍은 x축(150,0)–(-150,0) 선이 판의 x축과 평행하도록. +1° = 시계방향(위에서 볼 때)으로 돌려 보냄
+#   오른쪽 점이 판 x축보다 기둥 쪽(위)에 찍히면 + 값. 베이스를 놓은 방향에 따라 달라지므로 대회장에서 다시 잴 것
+JOINT_OFFSET_DEG = {"shoulder_pan": 0.0, "wrist_flex": 11.0}
 _JAW = ([0.0202, 0.0188, -0.0234], [1.5708, -5.24284e-08, -1.41553e-15])  # gripper 관절 (움직이는 집게 회전축)
 
 
@@ -85,8 +92,18 @@ def robot_to_world(p):
 
 
 # ── 정기구학 (FK): 모터 각도 → 집게 끝 위치 ──────────────────────────────────────────
+def _to_urdf(q_deg: dict) -> dict:
+    """모터 각도 → URDF 각도 (JOINT_OFFSET_DEG 빼기)."""
+    return {n: v - JOINT_OFFSET_DEG.get(n, 0.0) for n, v in q_deg.items()}
+
+
+def _to_motor(q_deg: dict) -> dict:
+    return {n: v + JOINT_OFFSET_DEG.get(n, 0.0) for n, v in q_deg.items()}
+
+
 def fk(q_deg: dict) -> dict:
-    """URDF 그대로 계산. 반환: 대회 좌표계의 TCP 위치, 집게 방향, 집게 닫히는 방향."""
+    """모터 각도 → 대회 좌표계의 TCP 위치, 집게 방향, 집게 닫히는 방향 (URDF + 0° 보정)."""
+    q_deg = _to_urdf({n: q_deg.get(n, 0.0) for n in JOINTS})
     m = np.eye(4)
     m[0, 3] = -_PAN_AXIS_X  # 원점을 1번 회전축으로
     frames = {}
@@ -110,7 +127,8 @@ def fk(q_deg: dict) -> dict:
 
 
 def joint_points(q_deg: dict) -> dict:
-    """각 관절 중심과 TCP의 대회 좌표 위치 — 바닥과 너무 가까운지 검사할 때 사용."""
+    """각 관절 중심과 TCP의 대회 좌표 위치 — 바닥과 너무 가까운지 검사할 때 사용. 입력 = 모터 각도."""
+    q_deg = _to_urdf({n: q_deg.get(n, 0.0) for n in JOINTS})
     m = np.eye(4)
     m[0, 3] = -_PAN_AXIS_X
     out = {}
@@ -248,7 +266,8 @@ def _ik_once(x: float, y: float, z: float, yaw_deg: float) -> dict:
     q3 = (PC["A2"] - a_fo) - q2
     q4 = 90.0 - q2 - q3
 
-    q = {"shoulder_pan": pan, "shoulder_lift": q2, "elbow_flex": q3, "wrist_flex": q4, "wrist_roll": 0.0}
+    # 여기까지는 실제(URDF) 각도 → 모터에 보낼 각도로 바꾼다
+    q = _to_motor({"shoulder_pan": pan, "shoulder_lift": q2, "elbow_flex": q3, "wrist_flex": q4, "wrist_roll": 0.0})
     q["wrist_roll"] = _solve_roll(q, yaw_deg)
     return q
 

@@ -86,7 +86,21 @@ def main():
     parser.add_argument("--no-correct", action="store_true", help="도착 후 처짐 보정 끄기 (보정 전후 비교용)")
     parser.add_argument("--min-z", type=float, default=MIN_TCP_Z,
                         help=f"집게 끝 최소 높이 [mm] (기본 {MIN_TCP_Z:.0f}). 오차를 확인한 뒤에만 낮추세요")
+    parser.add_argument("--wrist-offset", type=float, default=None,
+                        help=f"손목(4번) 0° 보정 [도] 시험용. 생략하면 ik.py 값 ({ik.JOINT_OFFSET_DEG['wrist_flex']:+.1f}). "
+                             "+1° = 집게 끝 약 2.9mm 로봇 쪽으로")
+    parser.add_argument("--pan-offset", type=float, default=None,
+                        help=f"1번 회전 0° 보정 [도] 시험용. 생략하면 ik.py 값 ({ik.JOINT_OFFSET_DEG['shoulder_pan']:+.1f}). "
+                             "+ = 시계방향으로 돌려 보냄")
     args = parser.parse_args()
+    if args.pan_offset is not None:
+        if abs(args.pan_offset) > 10:
+            sys.exit("--pan-offset 은 -10~10 사이로 지정하세요.")
+        ik.JOINT_OFFSET_DEG["shoulder_pan"] = args.pan_offset
+    if args.wrist_offset is not None:
+        if abs(args.wrist_offset) > 20:
+            sys.exit("--wrist-offset 은 -20~20 사이로 지정하세요.")
+        ik.JOINT_OFFSET_DEG["wrist_flex"] = args.wrist_offset
     if args.min_z < 3:
         sys.exit("--min-z 는 3mm 이상으로 지정하세요 (집게 끝이 바닥에 닿지 않게).")
     globals()["MIN_TCP_Z"] = args.min_z
@@ -100,7 +114,8 @@ def main():
     names = ik.JOINTS  # 그리퍼(6번)는 움직이지 않음
 
     print(f"좌표계: {'대회 (x 오른쪽, y 정면)' if args.frame == 'world' else '로봇 (X 정면, Y 왼쪽)'}, "
-          f"베이스 바닥 z = {args.base_z} mm, 속도 {args.speed}°/s, 집게 끝 최소 높이 {MIN_TCP_Z:.0f} mm")
+          f"베이스 바닥 z = {args.base_z} mm, 속도 {args.speed}°/s, 집게 끝 최소 높이 {MIN_TCP_Z:.0f} mm, "
+          f"손목 보정 {ik.JOINT_OFFSET_DEG['wrist_flex']:+.1f}°, 회전 보정 {ik.JOINT_OFFSET_DEG['shoulder_pan']:+.1f}°")
     try:
         arm.check_status()
         print("\n현재 각도:")
