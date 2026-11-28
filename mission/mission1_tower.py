@@ -1,14 +1,7 @@
 """
 미션 1 (규정 미션 A): 입력한 색 순서대로 탑 쌓기.
-첫 버전: 집게를 수직으로 세운 자세로 놓을 수 있는 층까지만 쌓는다 (대회장 기준 2층). 3층부터는 다음 단계.
-
-층마다:
-    1. 기본 자세(접은 자세)에서 카메라로 보기 → 그 층 색 블록 중 구역 1(0~60°, 120~180°)에 있는 것, 가까운 것부터
-    2. 블록 위로 가서 그리퍼 벌리기 → 수직 하강 → 닫기 → 물렸는지 확인 → 들어 올리기
-    3. 탑 위로 → 놓을 높이 12mm 위까지 내려간 뒤 1mm씩 천천히 내려가기
-       → 모터 부하(2·3·4번)가 튀거나 관절이 못 따라오면 = 아래 블록(또는 판)에 닿음 → 그 자리에서 놓기
-       → 계산상 닿는 높이보다 3mm 더 내려가도 변화가 없으면 그냥 놓음
-    4. 위로 빠지고 → 사진 자세로
+대회에서는 블록 중심을 탑 바로 위로 이동시켜 그리퍼를 열고, 옆으로 빠진 뒤 다음 블록을 찾는다.
+--home에서는 기존 수직 놓기를 사용한다.
 
 실행 (roboton 폴더에서):
     python -m mission.mission1_tower --dry-run --order RGB      # 로봇·카메라 없이 가짜 배치로 계획
@@ -32,24 +25,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import mission  # noqa: E402,F401
 import ik  # noqa: E402
 import mission_b as mb  # noqa: E402  (검증된 동작 Mover, 그리퍼 값, 키 입력)
-from mission.make_pairs import make_detector  # noqa: E402  (비전 검출기 연결)
+from mission.make_pairs import PHOTO_DEG, PHOTO_GRIPPER, make_detector  # noqa: E402
 from mission.moves import Moves  # noqa: E402  (기본 자세 · 블록 위로 · 집기)
 from vision_interface import Color, localize  # noqa: E402
 from vision_interface.rules import CUBE_SIZE_MM, MISSION_A_ZONE1  # noqa: E402
 
 # ── 탑 위치 ──────────────────────────────────────────────────────────────────────
-# 회전축에서 탑 중심까지 [mm]. 대회장 계산(2026-11-28): 반경 222~224 에서 1~2층 수직 + 3~9층 수평이 이어짐
-# (220 이하는 4층 수평이 안 되고, 226 이상은 2층 수직이 안 됨). 2층은 들어갈 때 틈 3mm 로 (APPROACH_CLEAR_L2)
-TOWER_R = 223.0
-TOWER_ANGLE = 70.0     # +x(오른쪽)에서 반시계 [deg]. 탑 구역 60~120°. 기둥(정면)을 피해 70° (반대쪽은 110°)
-TOWER_YAW = 0.0        # 탑 블록 방향 [deg]
-TOWER_X = TOWER_R * math.cos(math.radians(TOWER_ANGLE))
-TOWER_Y = TOWER_R * math.sin(math.radians(TOWER_ANGLE))
-# --home (집 연습): 탑 (0, 240), 구역 상관없이 보이는 블록 전부 집되 탑 중심 20mm 안은 제외,
+TOWER_X, TOWER_Y = 0.0, 145.0
+TOWER_YAW = 0.0
+# --home (집 연습): 구역 상관없이 보이는 블록 전부 집되 탑 중심 20mm 안은 제외,
 # 기본 자세는 make_pairs 의 새 기본 자세, 탑에 놓은 뒤 기본 자세로 돌아가지 않고 탑 위에서 바로 다음 블록으로.
-# (0, 240): 1~2층 수직 + 3~9층 수평이 끊김 없이 되는 자리 (수평 보정 10/-6 포함 계산, 2026-11-28).
-# (0, 235)는 3층 수평이 손목 한계를 0.6° 넘어서 안 됨. 수평 놓기는 아직 미션에 없음 (move_to sideplace 로 시험)
-HOME_TOWER_XY = (0.0, 240.0)
+# x=0에서 기둥 쪽 경계는 y=200mm. 탑 중심을 30mm 안쪽에 둔다.
+HOME_TOWER_XY = (0.0, 170.0)
 HOME_TOWER_EXCLUDE_MM = 20.0
 
 # ── 놓기 ─────────────────────────────────────────────────────────────────────────
@@ -79,6 +66,8 @@ def parse_order(text: str) -> list[Color]:
 
 class Tower(Moves):
     """사진 자세 · 블록 위로 가기 · 집기는 Moves(mission/moves.py), 여기는 탑에 놓기."""
+    home_deg = PHOTO_DEG
+    home_gripper = PHOTO_GRIPPER
     tx, ty = TOWER_X, TOWER_Y   # 탑 위치 (--home 이면 HOME_TOWER_XY 로 바꿈)
     # 탑에 놓을 때 쓸 손목(5번) 후보: 90° × 값. 앞에 있을수록 우선 (높이가 같으면).
     # 손목을 +90° 더 돌리면 집게 끝이 블록 중심보다 15mm 안쪽(로봇 쪽)에 와서 팔을 덜 뻗음 → 더 높이 올라감
@@ -109,7 +98,59 @@ class Tower(Moves):
             raise ik.Unreachable(f"{level}층: 수직 자세로는 탑 위 {need:.0f}mm까지 못 올라감 ({got})")
         return best[0], touch, best[1]
 
+    drop_from_above = True
+
+    def drop_poses(self, level):
+        # 블록 중심을 아래층 윗면보다 52 mm 높인다. 기울어진 25 mm 큐브의
+        # 최대 반대각선(21.7 mm)을 고려해도 블록 아래로 30 mm 이상 남는다.
+        z = (level - 1) * CUBE_SIZE_MM + 52.0
+        for pitch in (90, 0, 75, 15, 60, 30, 45):
+            try:
+                goal = ik.ik_side_grasp(self.tx, self.ty, z, 0.0, self.limits, alpha_deg=pitch)
+            except ik.Unreachable:
+                continue
+            yield z, pitch, goal
+
+    def drop_path_clear(self, start, end, surface):
+        # 블록의 외접구로 관절 보간 중 판 및 기존 탑과의 간격을 확인한다.
+        radius = math.sqrt(3) * CUBE_SIZE_MM / 2
+        for i in range(41):
+            q = {n: start[n] + (end[n] - start[n]) * i / 40 for n in ik.JOINTS}
+            f = ik.fk(q)
+            c = f["tcp"] + ik.GRASP_OFFSET_MM * f["open_dir"] - ik.SIDE_CENTER_BACK_MM * f["pointing"]
+            dx = max(abs(c[0] - self.tx) - CUBE_SIZE_MM / 2, 0)
+            dy = max(abs(c[1] - self.ty) - CUBE_SIZE_MM / 2, 0)
+            if c[2] < radius or (math.hypot(dx, dy) < radius and c[2] < surface + radius):
+                return False
+        return True
+
+    def drop(self, level):
+        if self.arm:
+            self._sync_q()
+        surface = (level - 1) * CUBE_SIZE_MM
+        side = 1 if ik.fk(self.m.q)["tcp"][0] >= self.tx else -1
+        for z, pitch, goal in self.drop_poses(level):
+            for sign in (side, -side):
+                try:
+                    approach = ik.ik_side_grasp(self.tx + sign * 55, self.ty, z, 0.0,
+                                                self.limits, alpha_deg=pitch)
+                except ik.Unreachable:
+                    continue
+                if not (self.drop_path_clear(self.m.q, approach, surface)
+                        and self.drop_path_clear(approach, goal, surface)):
+                    continue
+                self.m._send(approach)
+                self.m._send(goal)
+                if not self.m.holding():
+                    raise mb.StopRequested("투하 전 블록 놓침")
+                self.m.gripper(mb.GRIPPER_OPEN)
+                self.m._send(approach)
+                return f"투하 (블록 중심 z={z:.0f} mm, 집게 기울기 {pitch}°)"
+        raise mb.StopRequested(f"{level}층: 현재 집기 위치에서 탑 위로 이동할 경로가 없음")
+
     def place(self, level: int) -> str:
+        if self.drop_from_above:
+            return self.drop(level)
         m = self.m
         top, touch, k = self.level_heights(level)
         if k:
@@ -191,11 +232,11 @@ def main():
     print(f"베이스 바닥 z = {args.base_z} ({'집 책상' if args.base_z == 0 else '대회장: 판 윗면 = z 0'})")
     limits = ik.Limits.from_calibration()
 
-    home_tower = HOME_TOWER_XY if args.home else None   # --home: 탑 (0, 150), 구역 상관없이 집기
+    home_tower = HOME_TOWER_XY if args.home else None
+    Tower.drop_from_above = not args.home
+    Tower.tx, Tower.ty = HOME_TOWER_XY if args.home else (TOWER_X, TOWER_Y)
+    Tower.place_rolls = (0,)
     if args.home:
-        from mission.make_pairs import PHOTO_DEG as HOME_POSE   # --home 기본 자세 = make_pairs 새 기본 자세
-        Tower.tx, Tower.ty = HOME_TOWER_XY
-        Tower.home_deg = HOME_POSE
         Tower.place_rolls = (0, 1, -1)   # 탑에 놓을 때 손목 0, ±90° 중 가장 높이 올라가는 것
 
     # 수직 자세로 몇 층까지 되는지 미리 계산
@@ -203,17 +244,21 @@ def main():
     reachable = 0
     for level in range(1, len(order) + 1):
         try:
-            probe.level_heights(level)
+            if probe.drop_from_above:
+                if next(probe.drop_poses(level), None) is None:
+                    raise ik.Unreachable("탑 위 투하 자세에 닿지 않음")
+            else:
+                probe.level_heights(level)
             reachable = level
         except ik.Unreachable as e:
-            print(f"※ {e}")
+            print(f"※ {level}층 놓기 불가: {e}")
             break
     if args.home:
         print(f"탑 (집): ({Tower.tx:.1f}, {Tower.ty:.1f}), 블록 방향 {TOWER_YAW:.0f}° | 구역 상관없이 집기 "
               f"(탑 중심 {HOME_TOWER_EXCLUDE_MM:.0f}mm 안 제외) | 탑에 놓은 뒤 기본 자세로 안 돌아감")
     else:
-        print(f"탑: 반경 {TOWER_R:.0f}mm, {TOWER_ANGLE:.0f}° → ({TOWER_X:.1f}, {TOWER_Y:.1f}), 블록 방향 {TOWER_YAW:.0f}°")
-    print(f"순서 {''.join(c.value[0].upper() for c in order)} ({len(order)}층) → 수직 자세로 {reachable}층까지 쌓습니다")
+        print(f"대회 탑 ({TOWER_X}, {TOWER_Y}) mm: 탑 위에서 투하")
+    print(f"요청 {len(order)}층 중 놓기 자세 검사 통과: {reachable}층")
     if reachable == 0:
         sys.exit("1층도 놓을 수 없습니다. 탑 위치를 확인하세요.")
     order = order[:reachable]
@@ -349,7 +394,7 @@ def main():
                 else:
                     tower.go_photo()
                     at_home = True
-                placed = result.startswith("성공")
+                placed = result.startswith(("성공", "투하"))
                 break
             if not placed:
                 break
@@ -371,7 +416,7 @@ def main():
         if cam is not None:
             cam.release()
 
-    print(f"\n결과: {len(built)}층 쌓음 {''.join(c.value[0].upper() for c in built)}")
+    print(f"\n결과: {len(built)}층 처리 {''.join(c.value[0].upper() for c in built)}")
     if args.dry_run:
         print(f"예상 소요 시간: {m.est_s:.0f}초 (속도 {args.speed}°/s)")
     if m.warnings:

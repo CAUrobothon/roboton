@@ -59,11 +59,11 @@ PRESETS = [
     ("P13", 113.1, 113.1, True), ("P14", -27.8, 157.6, True), ("P15", -157.6, 27.8, True),
 ]
 # make_pairs · make_pairs_home 의 기본 자세 (사진 찍을 때 돌아오는 자세) = 사용자가 정한 각도 그대로 (2026-11-28).
-# 집게 끝 ≈ (-8, 161), 판 위 약 93mm(대회장) / 110mm(집) → 놓은 블록에 닿지 않음.
 # 미션 1·2 는 따로 moves.MISSION_HOME_DEG 를 씀.
 # ⚠️ 다른 자세로 바꾸지 말 것: 로봇 옆에 팔 고정 막대가 있어서, 1번을 크게 돌리면 막대에 부딪힌다.
-PHOTO_DEG = {"shoulder_pan": -3.52, "shoulder_lift": -95.52, "elbow_flex": 64.62,
-             "wrist_flex": 75.47, "wrist_roll": -9.19}
+PHOTO_DEG = {"shoulder_pan": -0.97, "shoulder_lift": -108.44, "elbow_flex": 21.45,
+             "wrist_flex": 102.90, "wrist_roll": -9.36}
+PHOTO_GRIPPER = 34.9
 YAW = 0.0
 # 놓기: 보통 속도(--speed)로 10mm씩 내려가다 집게 끝 SLOW_FROM_Z(15mm)부터는 SLOW_SPEED_DEG(10°/s)로 1mm씩,
 # 집게 끝이 RELEASE_TIP_Z(판 위 7mm)에 오면 그 자리에서 놓음.
@@ -280,7 +280,7 @@ def main():
 
     def go_photo():
         """기본 자세(PHOTO_DEG)로 바로 돌아가기. 그리퍼는 벌림."""
-        arm.move_together({**photo_raw, "gripper": arm.gripper_to_raw(mb.GRIPPER_OPEN)}, check)
+        arm.move_together({**photo_raw, "gripper": arm.gripper_to_raw(PHOTO_GRIPPER)}, check)
         m.q = {n: to_deg(arm.present(n), cal[n]) for n in ik.JOINTS}
 
     def go_above(x, y, tz):

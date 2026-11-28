@@ -48,7 +48,8 @@ def read_load(arm, name: str) -> float:
 
 
 class Moves:
-    home_deg = MISSION_HOME_DEG   # go_photo 가 돌아가는 기본 자세 (미션 1 --home 은 make_pairs 기본 자세로 바꿈)
+    home_deg = MISSION_HOME_DEG
+    home_gripper = mb.GRIPPER_OPEN
     # 탑 피하기 (미션 1 --home 만): (탑 x, 탑 y, 탑 꼭대기 z). None 이면 피하지 않음 (지금까지와 같음)
     avoid: tuple[float, float, float] | None = None
 
@@ -139,7 +140,7 @@ class Moves:
             self.m._send(dict(self.home_deg))
             return
         raw = {n: self.arm.deg_to_raw(n, self.home_deg[n]) for n in ik.JOINTS}
-        self.arm.move_together({**raw, "gripper": self.arm.gripper_to_raw(mb.GRIPPER_OPEN)}, self.check)
+        self.arm.move_together({**raw, "gripper": self.arm.gripper_to_raw(self.home_gripper)}, self.check)
         self._sync_q()
 
     def go_above(self, x, y, z, yaw):
