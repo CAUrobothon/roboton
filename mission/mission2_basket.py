@@ -7,7 +7,7 @@
       3분 제한도 담은 뒤에 확인한다. (q 키는 안전을 위해 언제든 즉시 정지)
 
 블록마다:
-    1. 기본 자세(접은 자세)에서 카메라로 보기 → 블록 고르기 (배치 구역 90~180° 안, 가려지지 않은 것)
+    1. 기본 자세(make_pairs 기본 자세)에서 카메라로 보기 → 블록 고르기 (배치 구역 90~180° 안, 가려지지 않은 것)
     2. 블록 위로 → 그리퍼 벌리기 → 수직 하강 → 닫기 → 물렸는지 확인 → 들어 올리기
     3. 그 색 바구니 (BASKETS 좌표) 위로 → 그리퍼 열어 떨어뜨리기 (블록 바닥이 벽 위보다 6mm 높은 곳)
     4. 사진 자세로
@@ -35,8 +35,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import mission  # noqa: E402,F401
 import ik  # noqa: E402
 import mission_b as mb  # noqa: E402  (검증된 동작 Mover, 그리퍼 값, 키 입력)
-from mission.make_pairs import make_detector  # noqa: E402
-from mission.moves import MISSION_HOME_DEG, Moves  # noqa: E402
+from mission.make_pairs import PHOTO_DEG, make_detector  # noqa: E402
+from mission.moves import Moves  # noqa: E402
 from vision_interface import Color, localize  # noqa: E402
 from vision_interface.rules import BASKET_POINTS, BASKET_RIM_HEIGHT_MM, CUBE_SIZE_MM, MISSION_B_PLACEMENT  # noqa: E402
 
@@ -71,7 +71,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dry-run", action="store_true", help="로봇·카메라 없이 가짜 배치로 계산만")
     ap.add_argument("--seed", type=int, default=None, help="--dry-run 배치 번호 (같은 색 중 무작위 선택에도 사용)")
-    ap.add_argument("--speed", type=float, default=20.0, help="관절 최대 속도 (도/초, 기본 20). 15면 3분을 넘을 수 있음")
+    ap.add_argument("--speed", type=float, default=30.0, help="관절 최대 속도 (도/초, 기본 20). 15면 3분을 넘을 수 있음")
     ap.add_argument("--base-z", type=float, default=-17.5, help="판 윗면(z=0) 기준 베이스 바닥 높이. 집 책상 0")
     ap.add_argument("--home", action="store_true",
                     help="집 책상: --base-z 0 + 검출기 집 카메라 값(make_pairs_home.HOME_OVERRIDES)")
@@ -135,6 +135,7 @@ def main():
 
     m = mb.Mover(arm, limits, args.speed, check)
     mv = Moves(m, arm, cal, limits, check)
+    mv.home_deg = PHOTO_DEG   # 기본 자세(사진 자세) = make_pairs 기본 자세
     done: list[Color] = []
     skipped: list[tuple[float, float]] = []
     at_photo = True   # 처음은 사진 자세에서 시작
@@ -150,7 +151,7 @@ def main():
             t0[0] = time.monotonic()
             print("시작!")
         else:
-            m.q = dict(MISSION_HOME_DEG)
+            m.q = dict(mv.home_deg)
             print("\n[dry-run] 로봇·카메라 없이 계산만 합니다.\n")
 
         while True:
