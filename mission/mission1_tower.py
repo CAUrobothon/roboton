@@ -1,6 +1,6 @@
 """
 미션 1 (규정 미션 A): 입력한 색 순서대로 탑 쌓기.
-대회에서는 블록 중심을 탑 바로 위로 이동시켜 그리퍼를 열고, 옆으로 빠진 뒤 다음 블록을 찾는다.
+대회에서는 낮은 층은 수직으로, 높은 층은 가능한 집게 기울기를 골라 접촉 높이까지 내려놓는다.
 --home에서는 기존 수직 놓기를 사용한다.
 
 실행 (roboton 폴더에서):
@@ -26,12 +26,15 @@ import mission  # noqa: E402,F401
 import ik  # noqa: E402
 import mission_b as mb  # noqa: E402  (검증된 동작 Mover, 그리퍼 값, 키 입력)
 from mission.make_pairs import PHOTO_DEG, PHOTO_GRIPPER, make_detector  # noqa: E402
-from mission.moves import Moves  # noqa: E402  (기본 자세 · 블록 위로 · 집기)
+from mission.moves import Moves, PICK_DX_MM  # noqa: E402
 from vision_interface import Color, localize  # noqa: E402
 from vision_interface.rules import CUBE_SIZE_MM, MISSION_A_ZONE1  # noqa: E402
 
 # ── 탑 위치 ──────────────────────────────────────────────────────────────────────
 TOWER_X, TOWER_Y = 0.0, 145.0
+CENTER_RADIUS_MM = 5.0
+UPPER_BACK_MM = 4.0  # 대회 3층부터 -y 방향
+TOWER_CLEARANCE_MARGIN_MM = 5.0
 TOWER_YAW = 0.0
 # --home (집 연습): 구역 상관없이 보이는 블록 전부 집되 탑 중심 20mm 안은 제외,
 # 기본 자세는 make_pairs 의 새 기본 자세, 탑에 놓은 뒤 기본 자세로 돌아가지 않고 탑 위에서 바로 다음 블록으로.
@@ -49,9 +52,9 @@ APPROACH_CLEAR_L2 = 3.0  # 2층만: 반경 223 에서 수직 자세로 올라갈
 SLOW_FROM = 10.0
 SLOW_SPEED_DEG = 10.0
 RELEASE_GAP = 2.0
+RETREAT_CLEAR_MM = 12.0  # 옆 이동 전 완성된 층 윗면과 집게 끝 사이의 최소 높이
 CARRY_MIN_Z = CUBE_SIZE_MM + 5.0 + mb.GRASP_Z   # 블록을 들고 다른 블록 위로 지나갈 때 집게 끝 최소 (경고용)
 MIN_SCORE = 0.5
-PICK_TRIES = 3
 
 LETTERS = {"R": Color.RED, "G": Color.GREEN, "B": Color.BLUE}
 
@@ -98,61 +101,123 @@ class Tower(Moves):
             raise ik.Unreachable(f"{level}층: 수직 자세로는 탑 위 {need:.0f}mm까지 못 올라감 ({got})")
         return best[0], touch, best[1]
 
-    drop_from_above = True
+    tilted_placement = True
+    PLACE_LEVELS = 2
 
-    def drop_poses(self, level):
-        # 블록 중심을 아래층 윗면보다 52 mm 높인다. 기울어진 25 mm 큐브의
-        # 최대 반대각선(21.7 mm)을 고려해도 블록 아래로 30 mm 이상 남는다.
-        z = (level - 1) * CUBE_SIZE_MM + 52.0
-        for pitch in (90, 0, 75, 15, 60, 30, 45):
+    @staticmethod
+    def block_bottom(q):
+        # 면을 따라 집은 정육면체의 세 축을 바닥 법선에 투영한다.
+        f = ik.fk(q)
+        a, b = f["pointing"], f["open_dir"]
+        center = f["tcp"] + ik.GRASP_OFFSET_MM * b - ik.SIDE_CENTER_BACK_MM * a
+        extent = CUBE_SIZE_MM / 2 * (abs(a[2]) + abs(b[2]) + abs(a[0]*b[1] - a[1]*b[0]))
+        return center[2] - extent
+
+    def placement_paths(self, level):
+        surface = (level - 1) * CUBE_SIZE_MM
+        # 면이 수평에 가까운 자세부터 시도한다. 경로 전체를 계산한 뒤 움직인다.
+        pitches = range(0, 91, 2) if level == 3 else (90, 0, 80, 10, 70, 20, 60, 30, 50, 40)
+        for pitch in pitches:
+            def pose(z):
+                return ik.ik_side_grasp(self.tx, self.ty, z, 0.0,
+                                        self.limits, alpha_deg=pitch)
+
             try:
-                goal = ik.ik_side_grasp(self.tx, self.ty, z, 0.0, self.limits, alpha_deg=pitch)
+                z = surface + 30.0
+                entry = pose(z)
+                lift = []
+                lift_z = z
+                while ik.fk(lift[-1] if lift else entry)["tcp"][2] < surface + CUBE_SIZE_MM + RETREAT_CLEAR_MM + 1:
+                    lift_z += 3.0
+                    lift.append(pose(lift_z))
+                landing = []
+                bottom = self.block_bottom(entry)
+                while bottom > surface + 0.1:
+                    z -= min(1.0, bottom - surface)
+                    q = pose(z)
+                    next_bottom = self.block_bottom(q)
+                    if next_bottom >= bottom or next_bottom < surface - 0.1:
+                        raise ik.Unreachable("기울어진 블록의 접촉 높이 계산 실패")
+                    bottom = next_bottom
+                    landing.append(q)
             except ik.Unreachable:
                 continue
-            yield z, pitch, goal
+            if landing:
+                yield pitch, entry, landing, lift, lift_z
 
-    def drop_path_clear(self, start, end, surface):
+    def placement_path_clear(self, start, end, surface):
         # 블록의 외접구로 관절 보간 중 판 및 기존 탑과의 간격을 확인한다.
         radius = math.sqrt(3) * CUBE_SIZE_MM / 2
         for i in range(41):
             q = {n: start[n] + (end[n] - start[n]) * i / 40 for n in ik.JOINTS}
             f = ik.fk(q)
             c = f["tcp"] + ik.GRASP_OFFSET_MM * f["open_dir"] - ik.SIDE_CENTER_BACK_MM * f["pointing"]
-            dx = max(abs(c[0] - self.tx) - CUBE_SIZE_MM / 2, 0)
-            dy = max(abs(c[1] - self.ty) - CUBE_SIZE_MM / 2, 0)
+            # 현재 목표와 기준점 주변에 이미 쌓인 층을 모두 포함한다.
+            dx = max(abs(c[0] - TOWER_X) - CUBE_SIZE_MM / 2 - TOWER_CLEARANCE_MARGIN_MM, 0)
+            dy = max(TOWER_Y - UPPER_BACK_MM - c[1], c[1] - TOWER_Y) - CUBE_SIZE_MM / 2
+            dy = max(dy - TOWER_CLEARANCE_MARGIN_MM, 0)
             if c[2] < radius or (math.hypot(dx, dy) < radius and c[2] < surface + radius):
                 return False
         return True
 
-    def drop(self, level):
+    def place_tilted(self, level):
         if self.arm:
             self._sync_q()
         surface = (level - 1) * CUBE_SIZE_MM
         side = 1 if ik.fk(self.m.q)["tcp"][0] >= self.tx else -1
-        for z, pitch, goal in self.drop_poses(level):
+        for pitch, entry, landing, lift, lift_z in self.placement_paths(level):
             for sign in (side, -side):
                 try:
-                    approach = ik.ik_side_grasp(self.tx + sign * 55, self.ty, z, 0.0,
-                                                self.limits, alpha_deg=pitch)
+                    approach = ik.ik_side_grasp(self.tx + sign * 55, self.ty, surface + 30.0,
+                                                0.0, self.limits, alpha_deg=pitch)
+                    exit_pose = ik.ik_side_grasp(self.tx - 15, self.ty,
+                                                 lift_z, 0.0, self.limits, alpha_deg=pitch)
+                    raised = lift[-1] if lift else entry
+                    if any(ik.fk({n: raised[n] + (exit_pose[n] - raised[n]) * i / 40 for n in ik.JOINTS})
+                           ["tcp"][2] < surface + CUBE_SIZE_MM + RETREAT_CLEAR_MM for i in range(41)):
+                        continue
                 except ik.Unreachable:
                     continue
-                if not (self.drop_path_clear(self.m.q, approach, surface)
-                        and self.drop_path_clear(approach, goal, surface)):
+                if not (self.placement_path_clear(self.m.q, approach, surface)
+                        and self.placement_path_clear(approach, entry, surface)):
                     continue
                 self.m._send(approach)
-                self.m._send(goal)
+                self.m._send(entry)
                 if not self.m.holding():
-                    raise mb.StopRequested("투하 전 블록 놓침")
-                self.m.gripper(mb.GRIPPER_OPEN)
-                self.m._send(approach)
-                return f"투하 (블록 중심 z={z:.0f} mm, 집게 기울기 {pitch}°)"
-        raise mb.StopRequested(f"{level}층: 현재 집기 위치에서 탑 위로 이동할 경로가 없음")
+                    raise mb.StopRequested("하강 전 블록 놓침")
+                speed = self.arm.speed if self.arm else self.m.speed
+                try:
+                    if self.arm:
+                        self.arm.speed = min(speed, SLOW_SPEED_DEG)
+                    self.m.speed = min(speed, SLOW_SPEED_DEG)
+                    for q in landing:
+                        self.check()
+                        self._waypoint(q, "탑 위로 천천히 하강")
+                    if self.arm:
+                        self._sync_q()
+                        gap = self.block_bottom(self.m.q) - surface
+                        if abs(gap) > 1.5:
+                            raise mb.StopRequested(f"놓기 높이 오차 {gap:+.1f}mm: 블록을 잡은 채 정지")
+                    if not self.m.holding():
+                        raise mb.StopRequested("하강 중 블록 놓침")
+                    self.m.gripper(mb.GRIPPER_OPEN)
+                    for q in [*reversed([entry] + landing[:-1]), *lift]:
+                        self._waypoint(q, "놓은 뒤 위로 빠지기")
+                finally:
+                    if self.arm:
+                        self.arm.speed = speed
+                    self.m.speed = speed
+                self.m._send(exit_pose)
+                return f"성공 (계산 접촉 높이에서 놓음, 집게 {pitch}°)"
+        raise mb.StopRequested(f"{level}층: 접촉 높이까지 내려놓을 경로가 없음")
 
     def place(self, level: int) -> str:
-        if self.drop_from_above:
-            return self.drop(level)
+        if self.tilted_placement and level > self.PLACE_LEVELS:
+            return self.place_tilted(level)
         m = self.m
         top, touch, k = self.level_heights(level)
+        if self.tilted_placement and top < level * CUBE_SIZE_MM + RETREAT_CLEAR_MM:
+            return self.place_tilted(level)
         if k:
             print(f"    ({level}층: 손목을 {90 * k:+d}° 더 돌려 놓음 → 탑 위 {top:.0f}mm까지 올라감)")
         q_top = self._grasp_q(self.tx, self.ty, top, TOWER_YAW, k)
@@ -173,7 +238,7 @@ class Tower(Moves):
         if not how.startswith("닿음"):
             how = f"블록 바닥 {RELEASE_GAP:.0f}mm 위에서 놓음 (집게 끝 {release:.0f}mm)"
         m.gripper(mb.GRIPPER_OPEN)
-        self.retreat_up(top, TOWER_YAW, roll_quarter=k)   # 그리퍼가 열리는 반대 방향으로 6mm → 수직으로 올라감
+        self.retreat_up(top, TOWER_YAW, side_mm=0.0, roll_quarter=k)
         return f"성공 ({how}{f', 손목 {90 * k:+d}°' if k else ''})"
 
 
@@ -197,14 +262,29 @@ def skip_reason(c, color: Color, skipped, home_tower=None) -> str | None:
     return None
 
 
+def placement_center(scene, p2w, built_levels):
+    # 카메라가 보는 맨 위 블록이 3층 이상이면 이미 뒤로 옮겨져 있다.
+    previous_y = TOWER_Y - (UPPER_BACK_MM if built_levels >= 3 else 0.0)
+    center = (TOWER_X, previous_y)
+    if built_levels == 0:
+        return center
+    nearest = math.inf
+    for cube in scene.cubes:
+        if cube.color not in LETTERS.values() or cube.score < MIN_SCORE or "partial" in cube.flags:
+            continue
+        x, y, _ = p2w.pixel_to_world(*cube.center_px, built_levels * CUBE_SIZE_MM)
+        distance = math.hypot(x - TOWER_X, y - previous_y)
+        if distance <= CENTER_RADIUS_MM and distance < nearest:
+            center, nearest = (x, y), distance
+    if built_levels == 2:
+        return center[0], center[1] - UPPER_BACK_MM
+    return center
+
+
 def choose(scene, color: Color, skipped, home_tower=None):
-    """같은 색 중: 대회 = 회전축에서 가까운 것부터, --home = 탑에서 가까운 것부터 (탑이 낮을 때 탑 근처를 먼저 치움)."""
+    """현재 층에 쓸 수 있는 블록 중 경기장 오른쪽(+x)부터 집는다."""
     cands = [c for c in scene.cubes if skip_reason(c, color, skipped, home_tower) is None]
-    if not cands:
-        return None
-    if home_tower is not None:
-        return min(cands, key=lambda c: math.hypot(c.pose.x_mm - home_tower[0], c.pose.y_mm - home_tower[1]))
-    return min(cands, key=lambda c: c.pose.r_mm)
+    return max(cands, key=lambda c: c.pose.x_mm, default=None)
 
 
 def main():
@@ -233,7 +313,7 @@ def main():
     limits = ik.Limits.from_calibration()
 
     home_tower = HOME_TOWER_XY if args.home else None
-    Tower.drop_from_above = not args.home
+    Tower.tilted_placement = not args.home
     Tower.tx, Tower.ty = HOME_TOWER_XY if args.home else (TOWER_X, TOWER_Y)
     Tower.place_rolls = (0,)
     if args.home:
@@ -243,12 +323,17 @@ def main():
     probe = Tower(mb.Mover(None, limits, args.speed, None), None, None, limits, lambda: None)
     reachable = 0
     for level in range(1, len(order) + 1):
+        if not args.home:
+            probe.ty = TOWER_Y - (UPPER_BACK_MM if level >= 3 else 0.0)
         try:
-            if probe.drop_from_above:
-                if next(probe.drop_poses(level), None) is None:
-                    raise ik.Unreachable("탑 위 투하 자세에 닿지 않음")
+            if probe.tilted_placement and level > probe.PLACE_LEVELS:
+                if next(probe.placement_paths(level), None) is None:
+                    raise ik.Unreachable("접촉 높이까지 하강할 자세가 없음")
             else:
-                probe.level_heights(level)
+                top, _, _ = probe.level_heights(level)
+                if (probe.tilted_placement and top < level * CUBE_SIZE_MM + RETREAT_CLEAR_MM
+                        and next(probe.placement_paths(level), None) is None):
+                    raise ik.Unreachable("놓은 뒤 탑 위로 빠질 높이 부족")
             reachable = level
         except ik.Unreachable as e:
             print(f"※ {level}층 놓기 불가: {e}")
@@ -257,7 +342,7 @@ def main():
         print(f"탑 (집): ({Tower.tx:.1f}, {Tower.ty:.1f}), 블록 방향 {TOWER_YAW:.0f}° | 구역 상관없이 집기 "
               f"(탑 중심 {HOME_TOWER_EXCLUDE_MM:.0f}mm 안 제외) | 탑에 놓은 뒤 기본 자세로 안 돌아감")
     else:
-        print(f"대회 탑 ({TOWER_X}, {TOWER_Y}) mm: 탑 위에서 투하")
+        print(f"대회 탑 ({TOWER_X}, {TOWER_Y}) mm: 놓은 뒤 탑 위 {RETREAT_CLEAR_MM:.0f}mm 이상 상승 후 이탈")
     print(f"요청 {len(order)}층 중 놓기 자세 검사 통과: {reachable}층")
     if reachable == 0:
         sys.exit("1층도 놓을 수 없습니다. 탑 위치를 확인하세요.")
@@ -275,6 +360,8 @@ def main():
             p2w = load_p2w()
         except (FileNotFoundError, ValueError) as e:
             sys.exit(str(e))
+        if not args.home:
+            p2w.camera_xyz_mm = (-13.1, 131.4, 601.0)  # 대회장 렌즈 중심, 판 윗면 기준
         cam = Camera(args.camera, *p2w.image_size)
         # --home: 검출기도 집 카메라 값 (make_pairs_home.HOME_OVERRIDES — 좌표쌍을 찍을 때와 같은 설정)
         from mission.make_pairs_home import HOME_OVERRIDES
@@ -304,8 +391,6 @@ def main():
     def check():
         if pressed_q():
             raise mb.StopRequested("q 키")
-        if t0[0] and time.monotonic() - t0[0] > mb.TIME_LIMIT_S:
-            raise mb.StopRequested("시간 초과")
 
     m = mb.Mover(arm, limits, args.speed, check)
     tower = Tower(m, arm, cal, limits, check)
@@ -331,8 +416,8 @@ def main():
         for level, color in enumerate(order, start=1):
             skipped: list[tuple[float, float]] = []
             placed = False
-            for attempt in range(PICK_TRIES):
-                # 블록 찾기: 못 찾으면 끝내지 않고, 기본 자세로 비켜서 1초마다 다시 본다 (q 키 · 3분 제한으로만 끝남)
+            while not placed:
+                # 블록을 못 찾으면 기본 자세로 비켜서 1초마다 다시 본다.
                 looks = 0
                 while True:
                     check()
@@ -369,12 +454,19 @@ def main():
                     print(f"[{level}층] {color.value} 블록 없음 → 중단")
                     break
                 p = cube.pose
+                if not args.home:
+                    tower.tx, tower.ty = placement_center(scene, p2w, len(built))
+                    print(f"[{level}층] 놓을 중심 ({tower.tx:.1f}, {tower.ty:.1f}) mm")
+                tower.obstacles = [
+                    (c.pose.x_mm + PICK_DX_MM, c.pose.y_mm, c.pose.yaw_deg or 0.0,
+                     c.color in (Color.WOOD, Color.UNKNOWN))
+                    for c in scene.cubes if c is not cube and c.pose is not None
+                ]
                 yaw = p.yaw_deg or 0.0
                 label = f"[{level}층] {color.value} (x={p.x_mm:.0f}, y={p.y_mm:.0f}, yaw={yaw:.0f})"
                 try:
                     if not tower.pick(p.x_mm, p.y_mm, yaw, from_photo=at_home):
-                        print(f"{label}: 놓침 → 다른 블록/다시")
-                        skipped.append((p.x_mm, p.y_mm))
+                        print(f"{label}: 놓침 → 같은 층의 {color.value} 블록을 다시 인식해 집기")
                         tower.go_photo()      # 팔이 블록 위에 떠서 카메라를 가리므로 기본 자세로
                         at_home = True
                         continue
@@ -387,15 +479,14 @@ def main():
                     continue
                 elapsed = (time.monotonic() - t0[0]) if t0[0] else m.est_s
                 print(f"[{elapsed:6.1f}s] {label}: {result}")
-                if args.dry_run:
+                placed = result.startswith("성공")
+                if args.dry_run and placed:
                     source.remove(cube)
-                if args.home:
+                if args.home and placed:
                     at_home = False           # 탑 위에 떠 있는 채로 다음 블록을 봄
                 else:
                     tower.go_photo()
                     at_home = True
-                placed = result.startswith(("성공", "투하"))
-                break
             if not placed:
                 break
             built.append(color)
