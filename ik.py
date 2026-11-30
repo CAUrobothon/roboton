@@ -246,6 +246,27 @@ def ik_topdown(x: float, y: float, z: float, yaw_deg: float = 0.0, limits: Limit
     return q
 
 
+def ik_topdown_roll(x: float, y: float, z: float, roll_deg: float, limits: Limits | None = None,
+                    tol_mm: float = 0.01) -> dict:
+    """ik_topdown 과 같은 수직 자세인데 손목(5번)은 roll_deg(모터 각도) 그대로 둔다.
+    블록을 놓은 뒤 빠져나올 때 쓴다: ik_topdown 은 자리마다 손목 각도를 새로 골라서, 블록이 팔 방향과 45°일 때
+    몇 mm만 움직여도 손목이 90° 가까이 돌아 블록을 칠 수 있다 (make_pairs P8 · P11, 2026-11-29)."""
+    target = np.array([x, y, z + sag_lift(x, y)], dtype=float)
+    aim = target.copy()
+    for _ in range(10):
+        q = _ik_once(*aim, 0.0)
+        q["wrist_roll"] = roll_deg
+        err = fk(q)["tcp"] - target
+        if np.linalg.norm(err) < tol_mm:
+            break
+        aim -= err
+    else:
+        raise Unreachable(f"보정이 수렴하지 않음 (남은 오차 {np.linalg.norm(err):.2f}mm)")
+    if limits is not None:
+        limits.check(q)
+    return q
+
+
 def ik_grasp(x: float, y: float, z: float, yaw_deg: float = 0.0, limits: Limits | None = None,
              roll_quarter: int = 0) -> dict:
     """

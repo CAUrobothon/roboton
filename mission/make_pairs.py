@@ -94,23 +94,26 @@ def make_detector(cam, overrides: dict | None = None):
     좌표쌍은 대회 때 블록 위치를 알려 줄 검출기와 같은 것으로 찍어야 그 검출기의 버릇까지 H에 맞춰진다.
     프레임은 camera_capture.Camera(항상 최신 프레임 보관)에서 0.1초 기다린 뒤 가져온다 → 호출 뒤의 새 프레임.
     overrides: 배치 16 설정 중 바꿀 값만 (예: 집 카메라 높이). None 이면 Bridge 설정 그대로."""
+    from functools import partial
+    from importlib.resources import files
+    from cubevision.registry import get_pipeline
     from vision_interface import CubevisionSource
     last = {}
-    detect, source_name = None, None
+    # 설정 파일은 두 모양 다 읽음: 값들만 있는 예전 모양, {"model": ..., "params": {값들}} 새 모양 (2026-11-29 바뀜)
+    raw = json.loads(files("vision_interface").joinpath("hsv_batch16.json").read_text(encoding="utf-8"))
+    params = raw["params"] if isinstance(raw.get("params"), dict) else raw
+    pipeline = get_pipeline(raw.get("model", "cv.hsv_ranges") if "params" in raw else "cv.hsv_ranges")
     if overrides:
-        from functools import partial
-        from importlib.resources import files
-        from cubevision.registry import get_pipeline
-        pipeline = get_pipeline("cv.hsv_ranges")
-        params = json.loads(files("vision_interface").joinpath("hsv_batch16.json").read_text(encoding="utf-8"))
         unknown = [k for k in overrides if k not in params]
         if unknown:
             raise ValueError(f"배치 16 설정에 없는 값: {unknown}")
         params = {**params, **overrides}
-        if pipeline.resolve(params) != params:
-            raise ValueError(f"검출기가 바꾼 값을 그대로 쓸 수 없음 (범위 밖?): {overrides}")
-        detect = partial(pipeline, params=params)
-        source_name = "cubevision:cv.hsv_ranges:batch16+" + ",".join(f"{k}={v}" for k, v in overrides.items())
+    if pipeline.resolve(params) != params:
+        raise ValueError(f"검출기가 설정 값을 그대로 쓸 수 없음 (범위 밖?): {overrides or '설정 파일 그대로'}")
+    detect = partial(pipeline, params=params)
+    source_name = "cubevision:cv.hsv_ranges:batch16" + (
+        "+" + ",".join(f"{k}={v}" for k, v in overrides.items()) if overrides else "")
+    if overrides:
         print(f"검출기: 배치 16 + 덮어쓴 값 {overrides}")
 
     def grab():
@@ -237,11 +240,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base-z", type=float, default=-17.5, help="판 윗면(z=0) 기준 베이스 바닥 높이. 집 책상 0")
     ap.add_argument("--camera", type=int, default=1)
-    ap.add_argument("--speed", type=float, default=25.0, help="관절 최대 속도 (도/초, 기본 25)")
+    ap.add_argument("--speed", type=float, default=40.0, help="관절 최대 속도 (도/초, 기본 40)")
     ap.add_argument("--port")
     args = ap.parse_args()
-    if not 0 < args.speed <= 30:
-        sys.exit("--speed 는 0보다 크고 30 이하로 지정하세요.")
+    if not 0 < args.speed <= 40:
+        sys.exit("--speed 는 0보다 크고 40 이하로 지정하세요.")
 
     ik.BASE_BOTTOM_Z = args.base_z
     limits = ik.Limits.from_calibration()
@@ -352,7 +355,7 @@ def main():
                 how = f"집게 끝 {RELEASE_TIP_Z:.0f}mm에서 놓음"
             print(f"  놓기: {how}")
             m.gripper(mb.GRIPPER_OPEN)
-            mv.retreat_up(tz, YAW)
+            mv.retreat_up(tz, YAW)   # 고정 집게 반대쪽으로 6mm → 수직으로 올라옴 (5번은 돌리지 않음)
 
             # 5. 사진 자세로 비키고 멈출 때까지 기다리기
             go_photo()
